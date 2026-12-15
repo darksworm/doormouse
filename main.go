@@ -35,7 +35,10 @@ type HealthChecker interface {
 }
 
 type WOLSender interface {
-	SendWOL(macAddr, broadcastIP string, port int) error
+	// SendWOL sends one magic packet. ctx bounds the send path, including any
+	// DNS resolution of broadcastIP: a slow lookup must not keep the caller -
+	// a shared wake that later requests join - running past its deadline.
+	SendWOL(ctx context.Context, macAddr, broadcastIP string, port int) error
 }
 
 type SSHExecutor interface {
@@ -604,7 +607,7 @@ func (s *DefaultSSHExecutor) ExecuteCommand(host, user, keyPath, command string)
 	return nil
 }
 
-func (w *UDPWOLSender) SendWOL(macAddr, broadcastIP string, port int) error {
+func (w *UDPWOLSender) SendWOL(ctx context.Context, macAddr, broadcastIP string, port int) error {
 	// Parse MAC address
 	mac, err := net.ParseMAC(macAddr)
 	if err != nil {
@@ -615,7 +618,7 @@ func (w *UDPWOLSender) SendWOL(macAddr, broadcastIP string, port int) error {
 	packet := w.createMagicPacket(mac)
 
 	// Send UDP packet
-	addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", broadcastIP, port))
+	addr, err := resolveUDPAddr(ctx, fmt.Sprintf("%s:%d", broadcastIP, port))
 	if err != nil {
 		return fmt.Errorf("failed to resolve UDP address: %w", err)
 	}
@@ -647,8 +650,31 @@ func (w *UDPWOLSender) createMagicPacket(mac net.HardwareAddr) []byte {
 	for i := 0; i < 16; i++ {
 		packet.Write(mac)
 	}
-
 	return packet.Bytes()
+}
+
+// resolveUDPAddr resolves an address like net.ResolveUDPAddr but honours ctx
+// while doing it: a broadcast_ip that is a hostname must not be able to run
+// the send past the caller's deadline. A hanging DNS lookup would otherwise
+// keep the shared wake in flight, and later requests would keep joining it.
+func resolveUDPAddr(ctx context.Context, address string) (*net.UDPAddr, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if net.ParseIP(host) == nil {
+		// PreferGo makes the resolver honour the context; the cgo resolver
+		// would block on the system's own DNS schedule instead.
+		ips, err := (&net.Resolver{PreferGo: true}).LookupHost(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no address found for %q", host)
+		}
+		host = ips[0]
+	}
+	return net.ResolveUDPAddr("udp", net.JoinHostPort(host, port))
 }
 
 // Main proxy service
@@ -1396,6 +1422,12 @@ func initialBurstDuration(m *Machine) time.Duration {
 	return time.Duration(effectiveBurstCount(m)-1) * wolBurstInterval
 }
 
+// wakeCheckReserve is held back from the pre-wake health check so that a
+// budget still leaves room for a confirmation check after the first burst:
+// a probe that runs to the deadline makes the wake fail without a single
+// packet ever having been sent.
+const wakeCheckReserve = 2 * time.Second
+
 // wakeAndWait makes sure a wake is in flight for the machine, then makes the
 // caller wait for its outcome bounded by the caller's ctx. The wake itself is
 // owned by the proxy, not by any request: it runs in its own goroutine on a
@@ -1486,7 +1518,9 @@ func (p *ProxyService) joinWake(ctx context.Context, machine *Machine, info *wak
 // sendWOL sends a magic packet to every interface of the machine. The proxy
 // cannot know which interface is able to wake the box, so one that fails must
 // not stop the others: it is an error only when no packet went out at all.
-func (p *ProxyService) sendWOL(machine *Machine) error {
+// ctx bounds the send path - including DNS resolution of a hostname
+// broadcastIP - with the wake deadline.
+func (p *ProxyService) sendWOL(ctx context.Context, machine *Machine) error {
 	interfaces := machine.Config.Interfaces
 	if len(interfaces) == 0 {
 		return fmt.Errorf("machine %s has no mac_address to send a WOL packet to", machine.Name)
@@ -1498,7 +1532,7 @@ func (p *ProxyService) sendWOL(machine *Machine) error {
 	}
 	var failures []failure
 	for _, iface := range interfaces {
-		err := p.wolSender.SendWOL(iface.MacAddress, iface.BroadcastIP, machine.Config.WolPort)
+		err := p.wolSender.SendWOL(ctx, iface.MacAddress, iface.BroadcastIP, machine.Config.WolPort)
 		if err != nil {
 			failures = append(failures, failure{iface, err})
 		}
@@ -1568,7 +1602,7 @@ func (p *ProxyService) reportWOLFailure(machine *Machine, iface WOLInterface, er
 // deliberately independent of any client request's deadline. Health probes run
 // on a context that expires with that budget, no burst starts once the budget
 // is spent, and a quiet period that would run past the deadline is cut short
-// so a check can still land in time.
+// once, so a check can still land in time.
 func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGen int) error {
 	wakeTimeout := p.config.Timeout
 	if machine.Config.WakeTimeout > 0 {
@@ -1583,12 +1617,12 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGe
 	burstCount := effectiveBurstCount(machine)
 	burstInterval := wolBurstInterval
 
-	// Health probes run on a context that dies with the wake budget, detached
-	// from any client: a probe still running when the budget runs out must not
-	// be able to complete the wake, and a slow probe against a sleeping host
-	// must not eat the budget the bursts need.
-	probeCtx, cancelProbes := context.WithTimeout(ctx, wakeTimeout)
-	defer cancelProbes()
+	// Probes and sends run on a context that dies with the wake budget,
+	// detached from any client: a probe still running when the budget runs out
+	// must not be able to complete the wake, and a slow probe against a
+	// sleeping host must not eat the budget the bursts need.
+	deadlineCtx, cancelDeadline := context.WithTimeout(ctx, wakeTimeout)
+	defer cancelDeadline()
 
 	// One check before anything is sent. The health cache goes stale on
 	// purpose (health_cache_duration is shorter than health_check_interval), so
@@ -1596,15 +1630,25 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGe
 	// for an awake machine whose entry aged out fires a burst it does not need
 	// and then waits startup_time before looking - about 31s with the defaults,
 	// which is longer than most clients are willing to wait.
-	if p.healthChecker.Check(probeCtx, machine.Config.HealthCheck, "", "wake") {
-		machine.mu.Lock()
-		machine.IsHealthy = true
-		machine.LastCheck = p.clock.Now()
-		machine.mu.Unlock()
+	//
+	// The check is capped below the full budget: it has to leave room for the
+	// first burst and a confirmation check inside it, or a slow probe would
+	// fail the wake without a single packet ever going out. A budget too tight
+	// for that skips the check and goes straight to packets.
+	if preBudget := wakeTimeout - initialBurstDuration(machine) - wakeCheckReserve; preBudget > 0 {
+		preCtx, cancelPre := context.WithTimeout(deadlineCtx, preBudget)
+		up := p.healthChecker.Check(preCtx, machine.Config.HealthCheck, "", "wake")
+		cancelPre()
+		if up {
+			machine.mu.Lock()
+			machine.IsHealthy = true
+			machine.LastCheck = p.clock.Now()
+			machine.mu.Unlock()
 
-		p.logger.Info("Machine %s answers a health check before any WOL was sent, no wake needed (gen=%d)",
-			machine.Name, wakeGen)
-		return nil
+			p.logger.Info("Machine %s answers a health check before any WOL was sent, no wake needed (gen=%d)",
+				machine.Name, wakeGen)
+			return nil
+		}
 	}
 
 	// sendWOLBurst sends burstCount packets burstInterval apart, each one to
@@ -1614,10 +1658,16 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGe
 	// cancellation cause) if the context is cancelled or the wake times out
 	// mid-burst.
 	sendWOLBurst := func(first bool) error {
+		// A cancelled wake sends nothing, not even the first packet.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
 		sent := 0
 		var lastErr error
 		for i := 0; i < burstCount; i++ {
-			if err := p.sendWOL(machine); err != nil {
+			if err := p.sendWOL(deadlineCtx, machine); err != nil {
 				lastErr = err
 				p.logger.Error("Failed to send WOL packet during burst (%d/%d) to %s: %v",
 					i+1, burstCount, machine.Name, err)
@@ -1645,9 +1695,14 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGe
 	}
 
 	firstBurst := true
+	// skippedWait marks that the deadline already cut one quiet period short.
+	// Later cycles keep the configured wait even when it no longer fits: the
+	// timeout ends the wake at the deadline either way, and a fast-failing
+	// check must not turn the loop into a packet-and-check storm.
+	skippedWait := false
 	for {
-		// The budget may already be spent: the pre-wake probe can run up to
-		// the deadline itself. Starting a burst nobody can confirm inside the
+		// The budget may already be spent: a slow probe can run up to the
+		// deadline itself. Starting a burst nobody can confirm inside the
 		// budget only delays the timeout.
 		select {
 		case <-timeout:
@@ -1663,10 +1718,17 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGe
 
 		// The quiet period only helps while it fits inside the budget: if
 		// waiting it out would run past the deadline, check now instead - the
-		// machine has already had the burst's worth of time to boot.
+		// machine has already had the burst's worth of time to boot. This
+		// happens at most once per wake: later cycles keep the configured
+		// wait even when it no longer fits, and the timeout ends the wake.
+		// The subtraction (rather than elapsed+wait) cannot overflow on an
+		// enormous configured duration.
 		wait := waitDuration
-		if elapsed := p.clock.Now().Sub(wakeStartTime); elapsed+wait > wakeTimeout {
-			wait = 0
+		if !skippedWait {
+			if remaining := wakeTimeout - p.clock.Now().Sub(wakeStartTime); wait > remaining {
+				wait = 0
+				skippedWait = true
+			}
 		}
 		if wait > 0 {
 			select {
@@ -1688,7 +1750,7 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGe
 			}
 		}
 
-		if p.healthChecker.Check(probeCtx, machine.Config.HealthCheck, "", "wake") {
+		if p.healthChecker.Check(deadlineCtx, machine.Config.HealthCheck, "", "wake") {
 			machine.mu.Lock()
 			machine.IsHealthy = true
 			machine.LastCheck = p.clock.Now()
@@ -2083,20 +2145,27 @@ func LoadConfig(filename string, clock Clock) (*ProxyConfig, error) {
 		}
 	}
 
-	// startup_time plus the initial burst must fit inside each machine's
-	// effective wake budget: its own wake_timeout when set, the global timeout
-	// otherwise. Otherwise the first post-burst check could only land after
-	// the deadline and no machine could ever be confirmed.
-	for _, m := range model.machines {
-		burst := initialBurstDuration(m)
-		if m.Config.WakeTimeout > 0 {
-			if startupTime+burst >= m.Config.WakeTimeout {
-				return nil, fmt.Errorf("startup_time (%v) plus the initial WOL burst (%v) must be less than wake_timeout (%v) for machine %s",
-					startupTime, burst, m.Config.WakeTimeout, m.Name)
+	// An explicitly configured startup_time plus the initial burst must fit
+	// inside each machine's effective wake budget: its own wake_timeout when
+	// set, the global timeout otherwise. An omitted startup_time never
+	// rejects: the derived value is capped by the budget above, and a budget
+	// too tight for burst plus quiet period is handled at wake time (the
+	// check lands right after the burst), not by refusing to start.
+	if startupTimeExplicit {
+		for _, m := range model.machines {
+			burst := initialBurstDuration(m)
+			// Compare against budget-burst instead of adding burst to
+			// startupTime: an enormous explicit value would overflow the sum
+			// and slip past the check.
+			if m.Config.WakeTimeout > 0 {
+				if m.Config.WakeTimeout <= burst || startupTime >= m.Config.WakeTimeout-burst {
+					return nil, fmt.Errorf("startup_time (%v) plus the initial WOL burst (%v) must be less than wake_timeout (%v) for machine %s",
+						startupTime, burst, m.Config.WakeTimeout, m.Name)
+				}
+			} else if timeout <= burst || startupTime >= timeout-burst {
+				return nil, fmt.Errorf("startup_time (%v) plus the initial WOL burst (%v) must be less than timeout (%v)",
+					startupTime, burst, timeout)
 			}
-		} else if startupTime+burst >= timeout {
-			return nil, fmt.Errorf("startup_time (%v) plus the initial WOL burst (%v) must be less than timeout (%v)",
-				startupTime, burst, timeout)
 		}
 	}
 

@@ -245,7 +245,7 @@ func newMockWOLSender() *mockWOLSender {
 	return &mockWOLSender{signal: make(chan struct{}, 100)}
 }
 
-func (m *mockWOLSender) SendWOL(mac, ip string, port int) error {
+func (m *mockWOLSender) SendWOL(_ context.Context, mac, ip string, port int) error {
 	m.mu.Lock()
 	m.calls = append(m.calls, wolCall{mac, ip, port})
 	err := m.err
@@ -2984,16 +2984,21 @@ func TestDefaultHealthCheckForDestination_RejectsHostWithoutPort(t *testing.T) {
 }
 
 // TestWaitForWake_ContextCancel checks that an already cancelled context stops
-// the wake immediately instead of sending packets nobody is waiting for.
+// the wake before a single packet goes out: the send path checks cancellation
+// first, so a wake nobody is waiting for sends nothing at all.
 func TestWaitForWake_ContextCancel(t *testing.T) {
 	tp := newTestProxy(t, nil)
+	tp.health.setResult(false)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // already cancelled
 
 	err := tp.svc.waitForWake(ctx, tp.machine, 0)
-	if err == nil {
-		t.Fatal("expected error from cancelled context, got nil")
+	if err != context.Canceled {
+		t.Fatalf("expected context.Canceled from a cancelled context, got: %v", err)
+	}
+	if got := tp.wol.callCount(); got != 0 {
+		t.Errorf("cancelled wake sent %d packets, want 0", got)
 	}
 }
 
@@ -3112,7 +3117,7 @@ func TestSendWOL_ReachesEveryInterface(t *testing.T) {
 	tp := newTestProxy(t, nil)
 	giveSecondInterface(tp)
 
-	if err := tp.svc.sendWOL(tp.machine); err != nil {
+	if err := tp.svc.sendWOL(context.Background(), tp.machine); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -3131,7 +3136,7 @@ func TestSendWOL_OneFailingInterfaceDoesNotStopTheOthers(t *testing.T) {
 	giveSecondInterface(tp)
 	tp.wol.errFor = map[string]error{"AA:BB:CC:DD:EE:FF": fmt.Errorf("network is unreachable")}
 
-	if err := tp.svc.sendWOL(tp.machine); err != nil {
+	if err := tp.svc.sendWOL(context.Background(), tp.machine); err != nil {
 		t.Fatalf("one packet went out, so the wake should carry on, got: %v", err)
 	}
 	if got := tp.wol.callCount(); got != 2 {
@@ -3154,7 +3159,7 @@ func TestSendWOL_UnreachableInterfaceIsLoggedOncePerWake(t *testing.T) {
 	tp.svc.logger = logger
 
 	for i := 0; i < 3; i++ {
-		if err := tp.svc.sendWOL(tp.machine); err != nil {
+		if err := tp.svc.sendWOL(context.Background(), tp.machine); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	}
@@ -3217,7 +3222,7 @@ func TestSendWOL_FailsWhenNoInterfaceCouldBeReached(t *testing.T) {
 	giveSecondInterface(tp)
 	tp.wol.err = fmt.Errorf("network is unreachable")
 
-	err := tp.svc.sendWOL(tp.machine)
+	err := tp.svc.sendWOL(context.Background(), tp.machine)
 	if err == nil {
 		t.Fatal("expected an error when no packet went out")
 	}
@@ -3232,7 +3237,7 @@ func TestSendWOL_MachineWithoutInterfaces(t *testing.T) {
 	tp := newTestProxy(t, nil)
 	tp.machine.Config.Interfaces = nil
 
-	err := tp.svc.sendWOL(tp.machine)
+	err := tp.svc.sendWOL(context.Background(), tp.machine)
 	if err == nil || !strings.Contains(err.Error(), testMachineName) {
 		t.Errorf("expected an error naming the machine, got: %v", err)
 	}
@@ -3326,6 +3331,252 @@ func TestWaitForWake_WOLRetransmission(t *testing.T) {
 	// Let it timeout so the goroutine exits cleanly.
 	tp.clock.Advance(tp.svc.config.Timeout + time.Millisecond)
 	<-result
+}
+
+// TestWaitForWake_BurstCountAtRuntime checks that a machine's wol_burst_count
+// is honoured at runtime, not just accepted by config: one burst sends exactly
+// that many packets, wolBurstInterval apart.
+func TestWaitForWake_BurstCountAtRuntime(t *testing.T) {
+	tp := newTestProxy(t, nil)
+	tp.health.setResult(false)
+	tp.machine.Config.WolBurstCount = 5
+
+	result := make(chan error, 1)
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+
+	// The pre-wake check fails and the first packet goes out immediately;
+	// every later packet needs one 500ms timer.
+	waitFor(t, 5*time.Second, "the pre-wake health check", func() bool {
+		return tp.health.checks() == 1
+	})
+	tp.clock.BlockUntil(2) // wake timeout + first burst-interval timer
+	for want := 2; want <= 5; want++ {
+		tp.clock.Advance(500 * time.Millisecond)
+		tp.wol.waitForCalls(t, want, 5*time.Second)
+		tp.clock.BlockUntil(want + 1) // next interval timer, or the wait after packet 5
+	}
+	if got := tp.wol.callCount(); got != 5 {
+		t.Errorf("burst sent %d packets, want exactly 5", got)
+	}
+
+	// Let the wake run to its timeout so the goroutine exits cleanly.
+	tp.clock.Advance(tp.svc.config.Timeout + time.Millisecond)
+	if err := <-result; err == nil {
+		t.Error("expected timeout error")
+	}
+}
+
+// TestWaitForWake_LaterBurstFailureKeepsWakeGoing checks the fail-fast gate is
+// first-burst only: once a burst has delivered packets, a later burst whose
+// sends all fail is logged and the wake goes on - it still confirms a machine
+// that comes up.
+func TestWaitForWake_LaterBurstFailureKeepsWakeGoing(t *testing.T) {
+	tp := newTestProxy(t, nil)
+	tp.health.setResult(false)
+
+	result := make(chan error, 1)
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+
+	// The first burst is delivered.
+	waitFor(t, 5*time.Second, "the pre-wake health check", func() bool {
+		return tp.health.checks() == 1
+	})
+	tp.clock.BlockUntil(2)
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.clock.BlockUntil(3)
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.clock.BlockUntil(4) // burst done; the startup wait
+	tp.wol.waitForCalls(t, 3, 5*time.Second)
+
+	// From here on every send fails.
+	tp.wol.mu.Lock()
+	tp.wol.errFor = map[string]error{"AA:BB:CC:DD:EE:FF": fmt.Errorf("network is unreachable")}
+	tp.wol.mu.Unlock()
+
+	// The first in-loop check fails and the second burst's sends all fail -
+	// the wake must not end there.
+	tp.clock.Advance(tp.svc.config.StartupTime)
+	waitFor(t, 5*time.Second, "the first in-loop check", func() bool {
+		return tp.health.checks() == 2
+	})
+	tp.clock.BlockUntil(5) // second burst's first interval timer
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.clock.BlockUntil(6)
+	tp.clock.Advance(500 * time.Millisecond) // second burst fully failed
+
+	select {
+	case err := <-result:
+		t.Fatalf("wake ended on a failed later burst: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// The machine comes up and the wake still confirms it.
+	tp.health.setResult(true)
+	tp.clock.Advance(500 * time.Millisecond) // the halved wait after burst two
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("expected nil after the machine came up, got: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wake never confirmed the machine")
+	}
+}
+
+// TestWaitForWake_CheckLandsRightAfterBurstWhenQuietPeriodDoesNotFit checks
+// that a quiet period which would run past the deadline is cut short: the
+// check lands right after the burst instead of after a wait that overshoots.
+func TestWaitForWake_CheckLandsRightAfterBurstWhenQuietPeriodDoesNotFit(t *testing.T) {
+	tp := newTestProxy(t, nil)
+	tp.health.setResult(false)
+	// 4.2s of quiet period fit the 5s budget on paper, but not once the
+	// burst has taken its 1s.
+	tp.svc.config.StartupTime = 4200 * time.Millisecond
+
+	result := make(chan error, 1)
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+
+	waitFor(t, 5*time.Second, "the pre-wake health check", func() bool {
+		return tp.health.checks() == 1
+	})
+	// Burst done at t+1s: the remaining 4s cannot hold the 4.2s quiet
+	// period, so the next check must land right after the burst - no further
+	// clock advance may be needed for it.
+	tp.clock.BlockUntil(2)
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.clock.BlockUntil(3)
+	tp.clock.Advance(500 * time.Millisecond)
+	waitFor(t, 2*time.Second, "the check right after the burst", func() bool {
+		return tp.health.checks() == 2
+	})
+
+	// The cut-short happens once: the next cycle waits the halved 2.1s and
+	// the wake then runs to its timeout.
+	tp.clock.BlockUntil(4)
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.clock.BlockUntil(5)
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.clock.BlockUntil(6) // burst two done; the 2.1s wait
+	tp.clock.Advance(tp.svc.config.Timeout + time.Millisecond)
+	if err := <-result; err == nil {
+		t.Error("expected timeout error")
+	}
+}
+
+// TestWaitForWake_SkippedWaitDoesNotBecomeASpin checks that cutting one wait
+// short does not degenerate: with a zero startup wait and a long fixed
+// interval, the wake performs its immediate check and then waits again - it
+// cannot spam packets and checks until the budget expires.
+func TestWaitForWake_SkippedWaitDoesNotBecomeASpin(t *testing.T) {
+	tp := newTestProxy(t, nil)
+	tp.health.setResult(false)
+	tp.machine.Config.WolBurstCount = 1
+	tp.svc.config.StartupTime = 0
+	tp.machine.Config.WakeHealthCheckInterval = time.Hour
+	tp.machine.Config.WakeTimeout = 10 * time.Second
+
+	result := make(chan error, 1)
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+
+	// One packet per burst and no interval timers: the startup wait is zero
+	// and the hour-long interval no longer fits the budget, so a check lands
+	// right after the burst - and the cycle after that waits again.
+	waitFor(t, 5*time.Second, "the check right after the burst", func() bool {
+		return tp.health.checks() >= 2
+	})
+
+	// The wake must be parked on a timer, not spinning: the budget expires.
+	tp.clock.Advance(10*time.Second + time.Millisecond)
+	if err := <-result; err == nil {
+		t.Error("expected timeout error")
+	}
+	if got := tp.wol.callCount(); got > 4 {
+		t.Errorf("wake sent %d packets - the cut-short wait became a spin", got)
+	}
+}
+
+// TestWaitForWake_BurstCountClampedAtRuntime checks that the 1-10 clamp
+// applies at runtime too: a machine configured with wol_burst_count = 20
+// bursts 10 packets, not 20.
+func TestWaitForWake_BurstCountClampedAtRuntime(t *testing.T) {
+	tp := newTestProxy(t, nil)
+	tp.health.setResult(false)
+	tp.machine.Config.WolBurstCount = 20
+	// The clamped burst takes 4.5s; the default 5s budget would skip the
+	// pre-wake probe entirely, so give this wake room to breathe.
+	tp.machine.Config.WakeTimeout = 10 * time.Second
+
+	result := make(chan error, 1)
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+
+	waitFor(t, 5*time.Second, "the pre-wake health check", func() bool {
+		return tp.health.checks() == 1
+	})
+	tp.clock.BlockUntil(2) // wake timeout + first burst-interval timer
+	for want := 2; want <= 10; want++ {
+		tp.clock.Advance(500 * time.Millisecond)
+		tp.wol.waitForCalls(t, want, 5*time.Second)
+		if want < 10 {
+			tp.clock.BlockUntil(want + 1) // the next interval timer
+		}
+	}
+	if got := tp.wol.callCount(); got != 10 {
+		t.Errorf("clamped burst sent %d packets, want 10", got)
+	}
+
+	// Let the wake run to its timeout so the goroutine exits cleanly.
+	tp.clock.Advance(tp.machine.Config.WakeTimeout + time.Millisecond)
+	if err := <-result; err == nil {
+		t.Error("expected timeout error")
+	}
+}
+
+// hangingHealthChecker never answers: every check blocks until its context
+// expires - the host that silently drops probes.
+type hangingHealthChecker struct {
+	*mockHealthChecker
+}
+
+func (h *hangingHealthChecker) Check(ctx context.Context, _, _ string, _ string) bool {
+	<-ctx.Done()
+	return false
+}
+
+// TestWaitForWake_BlockedProbeEndsAtDeadline checks that a health check which
+// never answers cannot run the wake past its budget: the deadline context
+// cancels it and the wake ends in a timeout error. The pre-wake probe is
+// capped below the budget, so the packets still go out.
+func TestWaitForWake_BlockedProbeEndsAtDeadline(t *testing.T) {
+	tp := newTestProxy(t, nil)
+	tp.machine.Config.WakeTimeout = 4 * time.Second
+	tp.svc.healthChecker = &hangingHealthChecker{mockHealthChecker: tp.health}
+
+	result := make(chan error, 1)
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+
+	// The pre-wake probe is capped at 4s - 1s burst - 2s reserve = 1s and
+	// gives up when its context expires; the burst then goes out on schedule.
+	tp.clock.BlockUntil(2)
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.clock.BlockUntil(3)
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.clock.BlockUntil(4) // burst done; the startup wait
+	tp.clock.Advance(tp.svc.config.StartupTime)
+
+	// The in-loop check blocks on the full 4s deadline. The fake clock runs
+	// past it: the timeout must end the wake, and no second burst may start.
+	tp.clock.Advance(4*time.Second + time.Millisecond)
+	select {
+	case err := <-result:
+		if err == nil || !strings.Contains(err.Error(), "timeout") {
+			t.Errorf("expected a timeout error, got: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("wake did not end at the deadline")
+	}
+	if got := tp.wol.callCount(); got != 3 {
+		t.Errorf("wake sent %d packets, want exactly one burst of 3", got)
+	}
 }
 
 func TestStartInactivityMonitor_TriggersShutdown(t *testing.T) {
@@ -4444,7 +4695,18 @@ destination = "http://nas.local"
 		t.Errorf("a quiet period that leaves no room for a check after the burst must be rejected, got: %v", err)
 	}
 	if err := load(t, `startup_time = "58s"`, ""); err != nil {
-		t.Errorf("a quiet period that fits the budget with room for the burst must be accepted, got: %v", err)
+		t.Errorf("a quiet period that leaves room for the burst and a check must be accepted, got: %v", err)
+	}
+	// The max int64 duration plus the burst overflows to negative, so a naive
+	// startupTime+burst >= budget comparison would accept it. Compare against
+	// budget-burst instead.
+	if err := load(t, `startup_time = "2562047h47m16.854775807s"`, ""); err == nil ||
+		!strings.Contains(err.Error(), "must be less than timeout") {
+		t.Errorf("an overflowing startup_time must be rejected against the timeout, got: %v", err)
+	}
+	if err := load(t, `startup_time = "2562047h47m16.854775807s"`, `wake_timeout = "1m"`); err == nil ||
+		!strings.Contains(err.Error(), "must be less than wake_timeout") {
+		t.Errorf("an overflowing startup_time must be rejected against the wake_timeout, got: %v", err)
 	}
 }
 
@@ -4511,6 +4773,17 @@ destination = "http://nas.local"
 	if _, err := load(t, "10m", "startup_time = \"9s\"", "wake_timeout = \"8s\""); err == nil ||
 		!strings.Contains(err.Error(), "must be less than wake_timeout") {
 		t.Errorf("an explicit startup_time above a wake_timeout must be rejected, got: %v", err)
+	}
+
+	// A budget too tight even for the burst keeps loading: the wake adapts
+	// (the pre-wake probe is skipped and the check lands right after the
+	// burst) instead of the proxy refusing to start. The merge-base loader
+	// accepted timeout = "1s"; the burst reservation must not regress that.
+	if _, err := load(t, "1s", "", ""); err != nil {
+		t.Errorf(`timeout = "1s" with no startup_time must load, got: %v`, err)
+	}
+	if _, err := load(t, "500ms", "", ""); err != nil {
+		t.Errorf(`timeout = "500ms" with no startup_time must load, got: %v`, err)
 	}
 }
 
