@@ -35,7 +35,10 @@ type HealthChecker interface {
 }
 
 type WOLSender interface {
-	SendWOL(macAddr, broadcastIP string, port int) error
+	// SendWOL sends one magic packet. ctx bounds the send path, including any
+	// DNS resolution of broadcastIP: a slow lookup must not keep the caller -
+	// a shared wake that later requests join - running past its deadline.
+	SendWOL(ctx context.Context, macAddr, broadcastIP string, port int) error
 }
 
 type SSHExecutor interface {
@@ -108,6 +111,7 @@ func (r *realTicker) Stop()               { r.t.Stop() }
 type Config struct {
 	Port                  string         `toml:"port"`
 	Timeout               string         `toml:"timeout"`
+	StartupTime           string         `toml:"startup_time,omitempty"`
 	RequestHeaderTimeout  string         `toml:"request_header_timeout,omitempty"`
 	ResponseHeaderTimeout string         `toml:"response_header_timeout,omitempty"`
 	ServerReadTimeout     string         `toml:"server_read_timeout,omitempty"`
@@ -126,20 +130,23 @@ type Config struct {
 
 // MachineEntry is a [[machines]] block as written in the config file.
 type MachineEntry struct {
-	Name                 string           `toml:"name"`
-	MacAddress           string           `toml:"mac_address,omitempty"`
-	BroadcastIP          string           `toml:"broadcast_ip,omitempty"`
-	WolPort              int              `toml:"wol_port,omitempty"`
-	Interfaces           []InterfaceEntry `toml:"interfaces,omitempty"`
-	HealthCheck          string           `toml:"health_check,omitempty"`
-	SSHHost              string           `toml:"ssh_host,omitempty"`
-	SSHUser              string           `toml:"ssh_user,omitempty"`
-	SSHKeyPath           string           `toml:"ssh_key_path,omitempty"`
-	ShutdownCommand      string           `toml:"shutdown_command,omitempty"`
-	ShutdownHTTPUrl      string           `toml:"shutdown_http_url,omitempty"`
-	ShutdownHTTPMethod   string           `toml:"shutdown_http_method,omitempty"`
-	ShutdownHTTPOKStatus int              `toml:"shutdown_http_ok_status,omitempty"`
-	InactivityThreshold  string           `toml:"inactivity_threshold,omitempty"`
+	Name                    string           `toml:"name"`
+	MacAddress              string           `toml:"mac_address,omitempty"`
+	BroadcastIP             string           `toml:"broadcast_ip,omitempty"`
+	WolPort                 int              `toml:"wol_port,omitempty"`
+	Interfaces              []InterfaceEntry `toml:"interfaces,omitempty"`
+	WolBurstCount           int              `toml:"wol_burst_count,omitempty"`
+	WakeTimeout             string           `toml:"wake_timeout,omitempty"`
+	WakeHealthCheckInterval string           `toml:"wake_health_check_interval,omitempty"`
+	HealthCheck             string           `toml:"health_check,omitempty"`
+	SSHHost                 string           `toml:"ssh_host,omitempty"`
+	SSHUser                 string           `toml:"ssh_user,omitempty"`
+	SSHKeyPath              string           `toml:"ssh_key_path,omitempty"`
+	ShutdownCommand         string           `toml:"shutdown_command,omitempty"`
+	ShutdownHTTPUrl         string           `toml:"shutdown_http_url,omitempty"`
+	ShutdownHTTPMethod      string           `toml:"shutdown_http_method,omitempty"`
+	ShutdownHTTPOKStatus    int              `toml:"shutdown_http_ok_status,omitempty"`
+	InactivityThreshold     string           `toml:"inactivity_threshold,omitempty"`
 }
 
 // InterfaceEntry is a [[machines.interfaces]] block as written in the config
@@ -182,17 +189,20 @@ type Target struct {
 type MachineConfig struct {
 	// Interfaces are the network interfaces a magic packet is sent to. Any one of
 	// them may be the one that can wake the box, so every wake tries them all.
-	Interfaces           []WOLInterface
-	WolPort              int
-	HealthCheck          string
-	SSHHost              string
-	SSHUser              string
-	SSHKeyPath           string
-	ShutdownCommand      string
-	ShutdownHTTPUrl      string
-	ShutdownHTTPMethod   string
-	ShutdownHTTPOKStatus int
-	InactivityThreshold  time.Duration
+	Interfaces              []WOLInterface
+	WolPort                 int
+	WolBurstCount           int           // WOL packets per burst (1-10, 0 = default)
+	WakeTimeout             time.Duration // per-machine wake bound (0 = global timeout)
+	WakeHealthCheckInterval time.Duration // fixed wake poll (0 = adaptive halving)
+	HealthCheck             string
+	SSHHost                 string
+	SSHUser                 string
+	SSHKeyPath              string
+	ShutdownCommand         string
+	ShutdownHTTPUrl         string
+	ShutdownHTTPMethod      string
+	ShutdownHTTPOKStatus    int
+	InactivityThreshold     time.Duration
 }
 
 // WOLInterface is one network interface of a machine and the broadcast address
@@ -247,6 +257,7 @@ type routing struct {
 type ProxyConfig struct {
 	Port                  string
 	Timeout               time.Duration
+	StartupTime           time.Duration
 	RequestHeaderTimeout  time.Duration
 	ResponseHeaderTimeout time.Duration
 	ServerReadTimeout     time.Duration
@@ -270,12 +281,25 @@ type Machine struct {
 	IsHealthy    bool
 	LastCheck    time.Time
 	IsWaking     bool
+	wakeGen      int       // monotonically increasing generation counter for wake operations
+	wake         *wakeInfo // in-flight (or most recently completed) wake generation
 	LastActivity time.Time
 	openConns    int
 	// wolFailures holds the interfaces already reported as unreachable during
 	// the current wake, so a dead one is logged once and not on every resend.
 	wolFailures map[string]bool
 	mu          sync.RWMutex
+}
+
+// wakeInfo carries the completion state of one wake generation. The error is
+// published and the done channel is closed in the same critical section
+// (finishWake), so a waiter that observes done always reads the result of the
+// exact generation it joined - even if a new wake has already started by
+// then.
+type wakeInfo struct {
+	gen  int
+	done chan struct{}
+	err  error
 }
 
 // openConnections reports how many forwarded connections are currently open. A
@@ -583,7 +607,7 @@ func (s *DefaultSSHExecutor) ExecuteCommand(host, user, keyPath, command string)
 	return nil
 }
 
-func (w *UDPWOLSender) SendWOL(macAddr, broadcastIP string, port int) error {
+func (w *UDPWOLSender) SendWOL(ctx context.Context, macAddr, broadcastIP string, port int) error {
 	// Parse MAC address
 	mac, err := net.ParseMAC(macAddr)
 	if err != nil {
@@ -594,7 +618,7 @@ func (w *UDPWOLSender) SendWOL(macAddr, broadcastIP string, port int) error {
 	packet := w.createMagicPacket(mac)
 
 	// Send UDP packet
-	addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", broadcastIP, port))
+	addr, err := resolveUDPAddr(ctx, fmt.Sprintf("%s:%d", broadcastIP, port))
 	if err != nil {
 		return fmt.Errorf("failed to resolve UDP address: %w", err)
 	}
@@ -626,8 +650,31 @@ func (w *UDPWOLSender) createMagicPacket(mac net.HardwareAddr) []byte {
 	for i := 0; i < 16; i++ {
 		packet.Write(mac)
 	}
-
 	return packet.Bytes()
+}
+
+// resolveUDPAddr resolves an address like net.ResolveUDPAddr but honours ctx
+// while doing it: a broadcast_ip that is a hostname must not be able to run
+// the send past the caller's deadline. A hanging DNS lookup would otherwise
+// keep the shared wake in flight, and later requests would keep joining it.
+func resolveUDPAddr(ctx context.Context, address string) (*net.UDPAddr, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if net.ParseIP(host) == nil {
+		// PreferGo makes the resolver honour the context; the cgo resolver
+		// would block on the system's own DNS schedule instead.
+		ips, err := (&net.Resolver{PreferGo: true}).LookupHost(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no address found for %q", host)
+		}
+		host = ips[0]
+	}
+	return net.ResolveUDPAddr("udp", net.JoinHostPort(host, port))
 }
 
 // Main proxy service
@@ -1343,45 +1390,137 @@ func (p *ProxyService) healthCacheStatus(machine *Machine) (cached bool, reason 
 	return true, ""
 }
 
+// defaultWOLBurstCount is how many magic packets a burst carries when the
+// machine does not configure wol_burst_count. A single packet is easy to lose
+// to a sleeping NIC or a switch that has not refreshed its ARP entry yet, so
+// each wake cycle sends a short burst instead.
+const defaultWOLBurstCount = 3
+
+// wolBurstInterval is the spacing between the packets of one burst.
+const wolBurstInterval = 500 * time.Millisecond
+
+// effectiveBurstCount is how many packets a burst of this machine carries,
+// after applying the configured default and the 1-10 clamp.
+func effectiveBurstCount(m *Machine) int {
+	count := m.Config.WolBurstCount
+	if count == 0 {
+		count = defaultWOLBurstCount
+	}
+	if count < 1 {
+		count = 1
+	} else if count > 10 {
+		count = 10
+	}
+	return count
+}
+
+// initialBurstDuration is how long the first burst occupies before the
+// startup_time quiet period can start: the packets go out wolBurstInterval
+// apart, so a burst of N packets spans (N-1) intervals. Config validation
+// reserves this much of every machine's wake budget.
+func initialBurstDuration(m *Machine) time.Duration {
+	return time.Duration(effectiveBurstCount(m)-1) * wolBurstInterval
+}
+
+// wakeCheckReserve is held back from the pre-wake health check so that a
+// budget still leaves room for a confirmation check after the first burst:
+// a probe that runs to the deadline makes the wake fail without a single
+// packet ever having been sent.
+const wakeCheckReserve = 2 * time.Second
+
+// wakeAndWait makes sure a wake is in flight for the machine, then makes the
+// caller wait for its outcome bounded by the caller's ctx. The wake itself is
+// owned by the proxy, not by any request: it runs in its own goroutine on a
+// background context (see runWake), so it keeps going even if the client that
+// triggered it - or every client - times out, disconnects, or the proxy is
+// asked to shut down. All requests (the one that started the wake and any
+// that join it) merely wait on the shared completion channel of the same wake
+// generation; a client that leaves only stops waiting, it never cancels the
+// wake.
 func (p *ProxyService) wakeAndWait(ctx context.Context, machine *Machine) error {
+	var info *wakeInfo
 	machine.mu.Lock()
 	if machine.IsWaking {
+		info = machine.wake
 		machine.mu.Unlock()
-		p.logger.Info("Machine %s wake already in progress, joining existing wait",
-			machine.Name)
-		return p.waitForWake(ctx, machine)
+		p.logger.Info("Machine %s wake already in progress, joining existing wait (gen=%d)",
+			machine.Name, info.gen)
+	} else {
+		machine.wakeGen++
+		machine.IsWaking = true
+		machine.LastActivity = p.clock.Now()
+		machine.wolFailures = nil
+		info = &wakeInfo{gen: machine.wakeGen, done: make(chan struct{})}
+		machine.wake = info
+		machine.mu.Unlock()
+
+		p.logger.Info("Machine %s is down, starting wake (gen=%d)", machine.Name, info.gen)
+		go p.runWake(machine, info)
 	}
+	return p.joinWake(ctx, machine, info)
+}
 
-	machine.IsWaking = true
-	machine.wolFailures = nil
-	machine.mu.Unlock()
+// runWake performs the actual wake (health check first, then WOL bursts and
+// health polling) for one generation, fully detached from any request context.
+// Clients routinely time out long before a machine can boot, so the wake must
+// outlive them: it runs on a fresh background context bounded only by the
+// (per-machine) wake timeout, and it always reaches finishWake, which releases
+// every waiter and clears IsWaking. waitForWake owns all packet sending, and
+// sends none at all if the machine turns out to be up already.
+func (p *ProxyService) runWake(machine *Machine, info *wakeInfo) {
+	p.logger.Info("WOL wake started for %s (gen=%d)", machine.Name, info.gen)
 
-	defer func() {
-		machine.mu.Lock()
-		machine.IsWaking = false
-		machine.mu.Unlock()
-	}()
+	wakeCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.finishWake(machine, info, p.waitForWake(wakeCtx, machine, info.gen))
+}
 
-	err := p.sendWOL(machine)
-
+// finishWake publishes the outcome of a wake generation, clears IsWaking and
+// releases every waiter in one critical section, so no new wake generation
+// can start in between the state update and the close of done: joiners that
+// wake up on done always observe the result of the generation they joined.
+func (p *ProxyService) finishWake(machine *Machine, info *wakeInfo, err error) {
 	machine.mu.Lock()
-	machine.LastActivity = p.clock.Now()
+	if machine.wakeGen == info.gen {
+		machine.IsWaking = false
+	}
+	info.err = err
 	machine.mu.Unlock()
+	close(info.done)
+}
 
-	if err != nil {
-		return fmt.Errorf("failed to send WOL: %w", err)
+// joinWake makes a request wait for one wake generation to finish, bounded by
+// the request's ctx. A result of ctx.Err() only means "this client stopped
+// waiting"; the wake itself keeps running (runWake is detached from the
+// request), so the machine is still confirmed even if every client gave up.
+func (p *ProxyService) joinWake(ctx context.Context, machine *Machine, info *wakeInfo) error {
+	if info == nil {
+		return fmt.Errorf("no in-flight wake to join for %s", machine.Name)
 	}
 
-	p.logger.Info("WOL packet sent to %s, waiting for server to wake",
-		machine.Name)
-
-	return p.waitForWake(ctx, machine)
+	select {
+	case <-info.done:
+		// finishWake published info.err in the same critical section that
+		// cleared IsWaking, before closing done: it always describes this
+		// generation, even if a new wake has already started meanwhile. The
+		// health cache must not second-guess that result - a background check
+		// flipping IsHealthy after the wake ended would otherwise turn the
+		// outcome this caller joined into something else.
+		if info.err != nil {
+			return info.err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // sendWOL sends a magic packet to every interface of the machine. The proxy
 // cannot know which interface is able to wake the box, so one that fails must
 // not stop the others: it is an error only when no packet went out at all.
-func (p *ProxyService) sendWOL(machine *Machine) error {
+// ctx bounds the send path - including DNS resolution of a hostname
+// broadcastIP - with the wake deadline.
+func (p *ProxyService) sendWOL(ctx context.Context, machine *Machine) error {
 	interfaces := machine.Config.Interfaces
 	if len(interfaces) == 0 {
 		return fmt.Errorf("machine %s has no mac_address to send a WOL packet to", machine.Name)
@@ -1393,7 +1532,7 @@ func (p *ProxyService) sendWOL(machine *Machine) error {
 	}
 	var failures []failure
 	for _, iface := range interfaces {
-		err := p.wolSender.SendWOL(iface.MacAddress, iface.BroadcastIP, machine.Config.WolPort)
+		err := p.wolSender.SendWOL(ctx, iface.MacAddress, iface.BroadcastIP, machine.Config.WolPort)
 		if err != nil {
 			failures = append(failures, failure{iface, err})
 		}
@@ -1432,46 +1571,216 @@ func (p *ProxyService) reportWOLFailure(machine *Machine, iface WOLInterface, er
 	}
 }
 
-func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine) error {
-	timeout := p.clock.After(p.config.Timeout)
-	healthCheckTicker := p.clock.NewTicker(p.config.PollInterval)
-	defer healthCheckTicker.Stop()
+// waitForWake brings the machine up. It first runs one health check before any
+// packet is sent: a stale health cache does not mean the machine is down, and a
+// machine that is already up should not pay for a burst and a startup quiet
+// period. Only if that check fails does the polling loop start, and each cycle
+// there is: send a burst of burstCount packets 500ms apart, THEN wait
+// waitDuration, and only THEN perform a single health check. Checking health
+// immediately after a burst is pointless - the machine hasn't had time to
+// boot - so the check waits out the quiet period, unless waiting it all would
+// run past the wake deadline, in which case the check lands at once.
+//
+// Every packet of a burst goes to every interface of the machine (sendWOL):
+// the proxy cannot know which one wakes the box. The first burst is the
+// fail-fast gate: if not one packet could be sent to not one interface,
+// waiting cannot help and the wake fails at once. A burst that fails only
+// later is logged and the wait goes on - packets already delivered may still
+// boot the machine.
+//
+// The first loop wait starts at startup_time (a machine that just got its WOL
+// packet cannot answer a health check yet). The interval between subsequent
+// checks is either:
+//   - adaptive (default): halved on every retry, floored at 500ms
+//     (30s, 15s, 7.5s, ...), which converges quickly once the machine is
+//     close to being up; or
+//   - fixed: the machine's wake_health_check_interval (e.g. 2s), which spots
+//     a booted machine within one interval (also floored at 500ms).
+//
+// The whole operation is bounded by the machine's wake timeout (its
+// wake_timeout, or the global timeout when the machine does not override it) -
+// deliberately independent of any client request's deadline. Health probes run
+// on a context that expires with that budget, no burst starts once the budget
+// is spent, and a quiet period that would run past the deadline is cut short
+// once, so a check can still land in time.
+func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGen int) error {
+	wakeTimeout := p.config.Timeout
+	if machine.Config.WakeTimeout > 0 {
+		wakeTimeout = machine.Config.WakeTimeout
+	}
+	checkInterval := machine.Config.WakeHealthCheckInterval
 
-	wolTicker := p.clock.NewTicker(500 * time.Millisecond)
-	defer wolTicker.Stop()
-
+	timeout := p.clock.After(wakeTimeout)
 	wakeStartTime := p.clock.Now()
-	p.logger.Info("Waiting for %s to wake (poll interval %v, timeout %v)",
-		machine.Name, p.config.PollInterval, p.config.Timeout)
+	waitDuration := p.config.StartupTime
 
-	for {
+	burstCount := effectiveBurstCount(machine)
+	burstInterval := wolBurstInterval
+
+	// Probes and sends run on a context that dies with the wake budget,
+	// detached from any client: a probe still running when the budget runs out
+	// must not be able to complete the wake, and a slow probe against a
+	// sleeping host must not eat the budget the bursts need.
+	deadlineCtx, cancelDeadline := context.WithTimeout(ctx, wakeTimeout)
+	defer cancelDeadline()
+
+	// One check before anything is sent. The health cache goes stale on
+	// purpose (health_cache_duration is shorter than health_check_interval), so
+	// "no fresh proof it is up" is not "it is down". Without this, a request
+	// for an awake machine whose entry aged out fires a burst it does not need
+	// and then waits startup_time before looking - about 31s with the defaults,
+	// which is longer than most clients are willing to wait.
+	//
+	// The check is capped below the full budget: it has to leave room for the
+	// first burst and a confirmation check inside it, or a slow probe would
+	// fail the wake without a single packet ever going out. A budget too tight
+	// for that skips the check and goes straight to packets.
+	if preBudget := wakeTimeout - initialBurstDuration(machine) - wakeCheckReserve; preBudget > 0 {
+		preCtx, cancelPre := context.WithTimeout(deadlineCtx, preBudget)
+		up := p.healthChecker.Check(preCtx, machine.Config.HealthCheck, "", "wake")
+		cancelPre()
+		if up {
+			machine.mu.Lock()
+			machine.IsHealthy = true
+			machine.LastCheck = p.clock.Now()
+			machine.mu.Unlock()
+
+			p.logger.Info("Machine %s answers a health check before any WOL was sent, no wake needed (gen=%d)",
+				machine.Name, wakeGen)
+			return nil
+		}
+	}
+
+	// sendWOLBurst sends burstCount packets burstInterval apart, each one to
+	// every interface of the machine (sendWOL). It fails the wake only when
+	// the FIRST burst could not send a single packet to a single interface:
+	// nothing went out, so waiting cannot help. It returns early (with the
+	// cancellation cause) if the context is cancelled or the wake times out
+	// mid-burst.
+	sendWOLBurst := func(first bool) error {
+		// A cancelled wake sends nothing, not even the first packet.
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		default:
+		}
+		sent := 0
+		var lastErr error
+		for i := 0; i < burstCount; i++ {
+			if err := p.sendWOL(deadlineCtx, machine); err != nil {
+				lastErr = err
+				p.logger.Error("Failed to send WOL packet during burst (%d/%d) to %s: %v",
+					i+1, burstCount, machine.Name, err)
+			} else {
+				sent++
+				p.logger.Info("Sent WOL burst packet %d/%d to %s",
+					i+1, burstCount, machine.Name)
+			}
+			if i < burstCount-1 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-timeout:
+					return fmt.Errorf("timeout waiting for %s to wake up after %v",
+						machine.Name, wakeTimeout)
+				case <-p.clock.After(burstInterval):
+				}
+			}
+		}
+		if first && sent == 0 {
+			return fmt.Errorf("no WOL packet could be sent to any interface of %s: %w",
+				machine.Name, lastErr)
+		}
+		return nil
+	}
+
+	firstBurst := true
+	// skippedWait marks that the deadline already cut one quiet period short.
+	// Later cycles keep the configured wait even when it no longer fits: the
+	// timeout ends the wake at the deadline either way, and a fast-failing
+	// check must not turn the loop into a packet-and-check storm.
+	skippedWait := false
+	for {
+		// The budget may already be spent: a slow probe can run up to the
+		// deadline itself. Starting a burst nobody can confirm inside the
+		// budget only delays the timeout.
+		select {
 		case <-timeout:
 			return fmt.Errorf("timeout waiting for %s to wake up after %v",
-				machine.Name, p.config.Timeout)
-		case <-wolTicker.C():
-			// Send additional WOL packets while waiting
-			err := p.sendWOL(machine)
-			if err != nil {
-				p.logger.Error("Failed to send additional WOL packet: %v", err)
-				// Continue waiting even if a packet fails to send
-			} else {
-				p.logger.Info("Sent additional WOL packet to %s",
-					machine.Name)
-			}
-		case <-healthCheckTicker.C():
-			if p.healthChecker.Check(ctx, machine.Config.HealthCheck, "", "wake") {
-				machine.mu.Lock()
-				machine.IsHealthy = true
-				machine.LastCheck = p.clock.Now()
-				machine.mu.Unlock()
+				machine.Name, wakeTimeout)
+		default:
+		}
 
-				wakeDuration := p.clock.Now().Sub(wakeStartTime)
-				p.logger.Info("Machine %s woke up after %v",
-					machine.Name, wakeDuration)
-				return nil
+		if err := sendWOLBurst(firstBurst); err != nil {
+			return err
+		}
+		firstBurst = false
+
+		// The quiet period only helps while it fits inside the budget: if
+		// waiting it out would run past the deadline, check now instead - the
+		// machine has already had the burst's worth of time to boot. This
+		// happens at most once per wake: later cycles keep the configured
+		// wait even when it no longer fits, and the timeout ends the wake.
+		// The subtraction (rather than elapsed+wait) cannot overflow on an
+		// enormous configured duration.
+		wait := waitDuration
+		if !skippedWait {
+			if remaining := wakeTimeout - p.clock.Now().Sub(wakeStartTime); wait > remaining {
+				wait = 0
+				skippedWait = true
+			}
+		}
+		if wait > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timeout:
+				return fmt.Errorf("timeout waiting for %s to wake up after %v",
+					machine.Name, wakeTimeout)
+			case <-p.clock.After(wait):
+			}
+		} else {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timeout:
+				return fmt.Errorf("timeout waiting for %s to wake up after %v",
+					machine.Name, wakeTimeout)
+			default:
+			}
+		}
+
+		if p.healthChecker.Check(deadlineCtx, machine.Config.HealthCheck, "", "wake") {
+			machine.mu.Lock()
+			machine.IsHealthy = true
+			machine.LastCheck = p.clock.Now()
+			machine.mu.Unlock()
+
+			// The machine answered, but if the budget ran out first this
+			// generation still ends in timeout - the budget is what waiters
+			// were promised. The refreshed cache serves the next request.
+			select {
+			case <-timeout:
+				return fmt.Errorf("timeout waiting for %s to wake up after %v",
+					machine.Name, wakeTimeout)
+			default:
+			}
+
+			wakeDuration := p.clock.Now().Sub(wakeStartTime)
+			p.logger.Info("Machine %s woke up after %v (gen=%d)",
+				machine.Name, wakeDuration, wakeGen)
+			return nil
+		}
+
+		if checkInterval > 0 {
+			if checkInterval < 500*time.Millisecond {
+				checkInterval = 500 * time.Millisecond
+			}
+			waitDuration = checkInterval
+		} else {
+			waitDuration = waitDuration / 2
+			if waitDuration < 500*time.Millisecond {
+				waitDuration = 500 * time.Millisecond
 			}
 		}
 	}
@@ -1718,6 +2027,25 @@ func LoadConfig(filename string, clock Clock) (*ProxyConfig, error) {
 		return nil, fmt.Errorf("invalid timeout: %w", err)
 	}
 
+	// startup_time is the quiet period between the first WOL packet and the
+	// first health check: a machine that was just sent a magic packet cannot
+	// answer one yet. It must fit inside each machine's wake budget (its
+	// wake_timeout, or the global timeout), or the wake times out before it
+	// ever checks.
+	//
+	// Whether it was written down matters: an explicit value is held to that
+	// rule strictly, while an omitted one is derived from the budgets the
+	// config actually uses, so a config with a short timeout that never asked
+	// for a 30s quiet period still loads.
+	startupTime := 30 * time.Second
+	startupTimeExplicit := config.StartupTime != ""
+	if startupTimeExplicit {
+		startupTime, err = time.ParseDuration(config.StartupTime)
+		if err != nil {
+			return nil, fmt.Errorf("invalid startup_time: %w", err)
+		}
+	}
+
 	if config.RequestHeaderTimeout == "" {
 		config.RequestHeaderTimeout = "30s"
 	}
@@ -1796,11 +2124,57 @@ func LoadConfig(filename string, clock Clock) (*ProxyConfig, error) {
 		return nil, err
 	}
 
+	// An omitted startup_time must not reject a config that never asked for a
+	// quiet period: the initial burst occupies part of every wake budget
+	// before the quiet period can start, so take the tightest effective budget
+	// in use, subtract the burst, and give half of what is left - always
+	// strictly inside the budget, with room for a check after the burst.
+	if !startupTimeExplicit {
+		for _, m := range model.machines {
+			budget := timeout
+			if m.Config.WakeTimeout > 0 {
+				budget = m.Config.WakeTimeout
+			}
+			room := budget - initialBurstDuration(m)
+			if room < 0 {
+				room = 0
+			}
+			if half := room / 2; half < startupTime {
+				startupTime = half
+			}
+		}
+	}
+
+	// An explicitly configured startup_time plus the initial burst must fit
+	// inside each machine's effective wake budget: its own wake_timeout when
+	// set, the global timeout otherwise. An omitted startup_time never
+	// rejects: the derived value is capped by the budget above, and a budget
+	// too tight for burst plus quiet period is handled at wake time (the
+	// check lands right after the burst), not by refusing to start.
+	if startupTimeExplicit {
+		for _, m := range model.machines {
+			burst := initialBurstDuration(m)
+			// Compare against budget-burst instead of adding burst to
+			// startupTime: an enormous explicit value would overflow the sum
+			// and slip past the check.
+			if m.Config.WakeTimeout > 0 {
+				if m.Config.WakeTimeout <= burst || startupTime >= m.Config.WakeTimeout-burst {
+					return nil, fmt.Errorf("startup_time (%v) plus the initial WOL burst (%v) must be less than wake_timeout (%v) for machine %s",
+						startupTime, burst, m.Config.WakeTimeout, m.Name)
+				}
+			} else if timeout <= burst || startupTime >= timeout-burst {
+				return nil, fmt.Errorf("startup_time (%v) plus the initial WOL burst (%v) must be less than timeout (%v)",
+					startupTime, burst, timeout)
+			}
+		}
+	}
+
 	return &ProxyConfig{
 		Port:                  config.Port,
 		SSLCertificate:        config.SSLCertificate,
 		SSLCertificateKey:     config.SSLCertificateKey,
 		Timeout:               timeout,
+		StartupTime:           startupTime,
 		RequestHeaderTimeout:  requestHeaderTimeout,
 		ResponseHeaderTimeout: responseHeaderTimeout,
 		ServerReadTimeout:     serverReadTimeout,
@@ -2054,6 +2428,10 @@ func validateDestination(name, destination string, isTCP bool) error {
 	return nil
 }
 
+// buildMachinesAndRoutes turns the flat [[machines]] and [[routes]] entries
+// into the live routing model: it validates each entry, derives a route's
+// health check from its destination when none is given, and rejects duplicate
+// hostnames, duplicate listen ports, unknown machines and malformed routes.
 func buildMachinesAndRoutes(machineEntries []MachineEntry, routeEntries []RouteEntry, clock Clock, fromLegacy bool) (routing, error) {
 	machines := make(map[string]*Machine)
 	routes := make([]*Route, 0, len(routeEntries))
@@ -2104,6 +2482,30 @@ func buildMachinesAndRoutes(machineEntries []MachineEntry, routeEntries []RouteE
 			}
 		}
 
+		var wakeTimeout time.Duration
+		if entry.WakeTimeout != "" {
+			wakeTimeout, err = time.ParseDuration(entry.WakeTimeout)
+			if err != nil {
+				return routing{}, fmt.Errorf("invalid wake_timeout for machine %s: %w", entry.Name, err)
+			}
+			if wakeTimeout <= 0 {
+				return routing{}, fmt.Errorf("wake_timeout for machine %s must be positive, got %v", entry.Name, wakeTimeout)
+			}
+		}
+
+		var wakeHealthCheckInterval time.Duration
+		if entry.WakeHealthCheckInterval != "" {
+			wakeHealthCheckInterval, err = time.ParseDuration(entry.WakeHealthCheckInterval)
+			if err != nil {
+				return routing{}, fmt.Errorf("invalid wake_health_check_interval for machine %s: %w", entry.Name, err)
+			}
+		}
+
+		if entry.WolBurstCount != 0 && (entry.WolBurstCount < 1 || entry.WolBurstCount > 10) {
+			return routing{}, fmt.Errorf("wol_burst_count for machine %s must be between 1 and 10, got %d",
+				entry.Name, entry.WolBurstCount)
+		}
+
 		interfaces, err := buildWOLInterfaces(entry)
 		if err != nil {
 			return routing{}, err
@@ -2112,17 +2514,20 @@ func buildMachinesAndRoutes(machineEntries []MachineEntry, routeEntries []RouteE
 		machines[entry.Name] = &Machine{
 			Name: entry.Name,
 			Config: &MachineConfig{
-				Interfaces:           interfaces,
-				WolPort:              entry.WolPort,
-				HealthCheck:          entry.HealthCheck,
-				SSHHost:              entry.SSHHost,
-				SSHUser:              entry.SSHUser,
-				SSHKeyPath:           entry.SSHKeyPath,
-				ShutdownCommand:      entry.ShutdownCommand,
-				ShutdownHTTPUrl:      entry.ShutdownHTTPUrl,
-				ShutdownHTTPMethod:   entry.ShutdownHTTPMethod,
-				ShutdownHTTPOKStatus: entry.ShutdownHTTPOKStatus,
-				InactivityThreshold:  inactivityThreshold,
+				Interfaces:              interfaces,
+				WolPort:                 entry.WolPort,
+				WolBurstCount:           entry.WolBurstCount,
+				WakeTimeout:             wakeTimeout,
+				WakeHealthCheckInterval: wakeHealthCheckInterval,
+				HealthCheck:             entry.HealthCheck,
+				SSHHost:                 entry.SSHHost,
+				SSHUser:                 entry.SSHUser,
+				SSHKeyPath:              entry.SSHKeyPath,
+				ShutdownCommand:         entry.ShutdownCommand,
+				ShutdownHTTPUrl:         entry.ShutdownHTTPUrl,
+				ShutdownHTTPMethod:      entry.ShutdownHTTPMethod,
+				ShutdownHTTPOKStatus:    entry.ShutdownHTTPOKStatus,
+				InactivityThreshold:     inactivityThreshold,
 			},
 			LastActivity: clock.Now(),
 		}
