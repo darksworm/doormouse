@@ -315,14 +315,17 @@ runs each wake as one background operation per machine:
   fail-fast gate: if no packet could be sent to any interface, waiting cannot
   help and the wake fails at once. A later burst that fails to send is logged
   and the wait goes on - packets already delivered may still boot the machine.
-- After that, each cycle re-sends the burst and waits again. The wait halves
-  each cycle (30s, 15s, 7.5s, ... down to 500ms) so the boot is spotted quickly,
-  or stays fixed at `wake_health_check_interval` - a fixed delay after each
-  burst, not a check interval - if you prefer predictable waits.
+- After that, each cycle re-sends the burst and waits again. The first check
+  after the burst always waits `startup_time`; `wake_health_check_interval`
+  then pins every later wait to a fixed value - a new burst goes out before
+  each wait, so it is not a check interval. Without it the wait halves each
+  cycle (30s, 15s, 7.5s, ... down to 500ms) so the boot is spotted quickly.
+  With `startup_time = "30s"` and `wake_health_check_interval = "2s"` the
+  first check waits 30s and every later one waits 2s.
 - The whole wake is bounded by `wake_timeout` (default: the global `timeout`),
   independent of any client's deadline. Health probes die with that budget, no
   burst starts once it is spent, and a quiet period that would run past the
-  deadline is cut short so a check can still land in time.
+  deadline is cut short once, so a check can still land in time.
 - The wake is owned by the proxy, not by the request that triggered it: clients
   that time out or disconnect stop waiting, but the wake keeps running, the
   machine still gets confirmed, and later requests join the in-flight wake
@@ -330,21 +333,23 @@ runs each wake as one background operation per machine:
 
 ```toml
 startup_time = "30s"   # global quiet period before the first health check; it
-                       # starts after the first burst's last packet. Quiet period
-                       # + burst must fit strictly inside each machine's effective
-                       # wake budget (its wake_timeout when set, otherwise the
-                       # global timeout) - anything else is rejected as a
-                       # configuration error. Omit it and the default is derived
-                       # from the tightest wake budget in the config, leaving room
-                       # for the burst.
+                       # starts after the first burst's last packet. An explicit
+                       # quiet period + burst must fit strictly inside each
+                       # machine's effective wake budget (its wake_timeout when
+                       # set, otherwise the global timeout) - anything else is
+                       # rejected. Omit it and the default is derived from the
+                       # tightest wake budget, leaving room for the burst; a
+                       # budget too tight for burst + quiet period adapts at
+                       # wake time instead of being rejected.
 
 [[machines]]
 name = "nas"
 wol_burst_count = 3            # 1-10; some NICs and switches drop a lone packet
 #wake_timeout = "2m"           # per-machine boot budget (default: global timeout)
-#wake_health_check_interval = "2s"  # fixed delay after each burst before the next check - a new burst
-                       # goes out first, and its packets add ~1s. Clamped to >= 500ms.
-                       # Default: adaptive halving of startup_time.
+#wake_health_check_interval = "2s"  # fixed delay between the checks after the first one: the first
+                       # post-burst check still waits startup_time (30s above, not 2s).
+                       # A new burst goes out before every wait, and its packets add ~1s.
+                       # Clamped to >= 500ms. Default: adaptive halving of startup_time.
 ```
 
 ## Idle shutdown
