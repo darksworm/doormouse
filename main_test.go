@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -193,6 +194,7 @@ type mockHealthChecker struct {
 	mu         sync.Mutex
 	result     bool
 	checkCount int
+	hosts      []string // the host each check was asked to send
 }
 
 func (m *mockHealthChecker) setResult(v bool) {
@@ -207,10 +209,17 @@ func (m *mockHealthChecker) checks() int {
 	return m.checkCount
 }
 
-func (m *mockHealthChecker) Check(_ context.Context, _, _ string) bool {
+func (m *mockHealthChecker) checkedHosts() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.hosts...)
+}
+
+func (m *mockHealthChecker) Check(_ context.Context, _, host, _ string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.checkCount++
+	m.hosts = append(m.hosts, host)
 	return m.result
 }
 
@@ -228,7 +237,8 @@ type mockWOLSender struct {
 	mu     sync.Mutex
 	calls  []wolCall
 	err    error
-	signal chan struct{} // receives on each call, for synchronisation
+	errFor map[string]error // per-MAC failures, for a machine with several interfaces
+	signal chan struct{}    // receives on each call, for synchronisation
 }
 
 func newMockWOLSender() *mockWOLSender {
@@ -238,12 +248,22 @@ func newMockWOLSender() *mockWOLSender {
 func (m *mockWOLSender) SendWOL(mac, ip string, port int) error {
 	m.mu.Lock()
 	m.calls = append(m.calls, wolCall{mac, ip, port})
+	err := m.err
+	if macErr, ok := m.errFor[mac]; ok {
+		err = macErr
+	}
 	m.mu.Unlock()
 	select {
 	case m.signal <- struct{}{}:
 	default:
 	}
-	return m.err
+	return err
+}
+
+func (m *mockWOLSender) sentCalls() []wolCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]wolCall(nil), m.calls...)
 }
 
 func (m *mockWOLSender) callCount() int {
@@ -401,8 +421,7 @@ func newTestProxy(t *testing.T, backendHandler http.Handler) *testProxy {
 		Name: testMachineName,
 		Config: &MachineConfig{
 			HealthCheck:     backendURL + "/health",
-			MacAddress:      "AA:BB:CC:DD:EE:FF",
-			BroadcastIP:     "255.255.255.255",
+			Interfaces:      []WOLInterface{{MacAddress: "AA:BB:CC:DD:EE:FF", BroadcastIP: "255.255.255.255"}},
 			WolPort:         9,
 			SSHHost:         "server.local",
 			SSHUser:         "admin",
@@ -883,6 +902,36 @@ destination = "http://nas.local"
 	mustContain(t, err, "health_chek")
 }
 
+func TestLoadConfig_MachineKeyBelowAnInterfaceBlockExplainsTheOrdering(t *testing.T) {
+	// TOML hands health_check to the interface above it. Reported as a bare
+	// unknown key, that reads like a typo in a key that is spelled correctly.
+	_, err := LoadConfig(writeTempConfig(t, machineAndRouteHeader+`
+[[machines]]
+name = "nas"
+broadcast_ip = "192.168.1.255"
+
+[[machines.interfaces]]
+mac_address = "AA:BB:CC:DD:EE:01"
+
+health_check = "tcp://nas.local:22"
+`+interfacesRoute), RealClock{})
+
+	mustContain(t, err, "machines.interfaces.health_check", "above")
+}
+
+func TestLoadConfig_UnknownMachineKeyGetsNoInterfaceHint(t *testing.T) {
+	_, err := LoadConfig(writeTempConfig(t, machineAndRouteHeader+`
+[[machines]]
+name = "nas"
+health_chek = "tcp://nas.local:22"
+`+interfacesRoute), RealClock{})
+
+	mustContain(t, err, "health_chek")
+	if strings.Contains(err.Error(), "interface") {
+		t.Errorf("a typo outside an interface block should not mention interfaces, got: %v", err)
+	}
+}
+
 func TestLoadConfig_MachineHealthCheckMustCarryAUsableScheme(t *testing.T) {
 	// Requiring the key to be non-empty is not enough: Check routes tcp:// to a dialer
 	// and everything else to an HTTP client, so a bare "nas.local:22" is parsed as a
@@ -1082,8 +1131,9 @@ func TestLoadConfig_MachinesAndRoutes(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected machine 'nas', got %v", cfg.Machines)
 	}
-	if machine.Config.MacAddress != "AA:BB:CC:DD:EE:FF" {
-		t.Errorf("MacAddress = %q", machine.Config.MacAddress)
+	wantInterfaces := []WOLInterface{{MacAddress: "AA:BB:CC:DD:EE:FF", BroadcastIP: "255.255.255.255"}}
+	if !reflect.DeepEqual(machine.Config.Interfaces, wantInterfaces) {
+		t.Errorf("Interfaces = %+v, want %+v", machine.Config.Interfaces, wantInterfaces)
 	}
 	if machine.Config.HealthCheck != "tcp://nas.local:22" {
 		t.Errorf("HealthCheck = %q", machine.Config.HealthCheck)
@@ -1348,6 +1398,158 @@ destination = "nas.local:22"
 	}
 }
 
+func TestLoadConfig_PreserveHostIsOptInPerRoute(t *testing.T) {
+	cfg := machinesRoutesConfig + `
+[[routes]]
+machine = "nas"
+hostname = "photos.home.com"
+destination = "http://nas.local"
+preserve_host = true
+`
+	result, err := LoadConfig(writeTempConfig(t, cfg), RealClock{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !result.RoutesByHostname["photos.home.com"].PreserveHost {
+		t.Error("route with preserve_host = true should preserve the Host header")
+	}
+	if result.RoutesByHostname["files.home.com"].PreserveHost {
+		t.Error("route without preserve_host should rewrite the Host header, as before")
+	}
+}
+
+func TestLoadConfig_PreserveHostOnTCPRouteIsRejected(t *testing.T) {
+	// A TCP route forwards raw bytes and never reads a Host header, so the
+	// setting could only mislead.
+	_, err := LoadConfig(writeTempConfig(t, machinesRoutesConfig+`
+[[routes]]
+machine = "nas"
+listen_port = 2222
+destination = "nas.local:22"
+preserve_host = true
+`), RealClock{})
+
+	mustContain(t, err, ":2222", "preserve_host")
+}
+
+const interfacesMachineHeader = machineAndRouteHeader + `
+[[machines]]
+name = "nas"
+health_check = "tcp://nas.local:22"
+`
+
+const interfacesRoute = `
+[[routes]]
+machine = "nas"
+hostname = "files.home.com"
+destination = "http://nas.local"
+`
+
+func TestLoadConfig_MachineWithSeveralInterfaces(t *testing.T) {
+	cfg, err := LoadConfig(writeTempConfig(t, interfacesMachineHeader+`
+broadcast_ip = "192.168.1.255"
+
+[[machines.interfaces]]
+mac_address = "AA:BB:CC:DD:EE:01"
+
+[[machines.interfaces]]
+mac_address = "AA:BB:CC:DD:EE:02"
+broadcast_ip = "192.168.20.255"
+`+interfacesRoute), RealClock{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// The machine's broadcast_ip is the default; an interface on another subnet
+	// overrides it.
+	want := []WOLInterface{
+		{MacAddress: "AA:BB:CC:DD:EE:01", BroadcastIP: "192.168.1.255"},
+		{MacAddress: "AA:BB:CC:DD:EE:02", BroadcastIP: "192.168.20.255"},
+	}
+	if got := cfg.Machines["nas"].Config.Interfaces; !reflect.DeepEqual(got, want) {
+		t.Errorf("Interfaces = %+v, want %+v", got, want)
+	}
+}
+
+func TestLoadConfig_InterfaceErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		machine   string
+		fragments []string
+	}{
+		{
+			name: "mac_address and interfaces together",
+			machine: `
+mac_address = "AA:BB:CC:DD:EE:01"
+broadcast_ip = "192.168.1.255"
+
+[[machines.interfaces]]
+mac_address = "AA:BB:CC:DD:EE:02"
+`,
+			fragments: []string{"nas", "mac_address", "interfaces"},
+		},
+		{
+			name: "interface without a mac_address",
+			machine: `
+broadcast_ip = "192.168.1.255"
+
+[[machines.interfaces]]
+broadcast_ip = "192.168.20.255"
+`,
+			fragments: []string{"nas", "interface 1", "needs a mac_address"},
+		},
+		{
+			name: "interface with a mistyped mac_address",
+			machine: `
+broadcast_ip = "192.168.1.255"
+
+[[machines.interfaces]]
+mac_address = "AA:BB:CC:DD:EE:01"
+
+[[machines.interfaces]]
+mac_address = "AA:BB:CC:DD:EE"
+`,
+			fragments: []string{"nas", "interface 2", "AA:BB:CC:DD:EE"},
+		},
+		{
+			name: "interface with no broadcast_ip to fall back on",
+			machine: `
+[[machines.interfaces]]
+mac_address = "AA:BB:CC:DD:EE:01"
+`,
+			fragments: []string{"nas", "AA:BB:CC:DD:EE:01", "broadcast_ip"},
+		},
+		{
+			name: "same interface listed twice",
+			machine: `
+broadcast_ip = "192.168.1.255"
+
+[[machines.interfaces]]
+mac_address = "AA:BB:CC:DD:EE:01"
+
+[[machines.interfaces]]
+mac_address = "aa-bb-cc-dd-ee-01"
+`,
+			fragments: []string{"nas", "twice"},
+		},
+		{
+			name: "mistyped top-level mac_address",
+			machine: `
+mac_address = "not-a-mac"
+broadcast_ip = "192.168.1.255"
+`,
+			fragments: []string{"nas", "mac_address", "not-a-mac"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadConfig(writeTempConfig(t, interfacesMachineHeader+tc.machine+interfacesRoute), RealClock{})
+			mustContain(t, err, tc.fragments...)
+		})
+	}
+}
+
 func TestLoadConfig_RouteWithUndialableDestination(t *testing.T) {
 	cfg := strings.Replace(machinesRoutesConfig,
 		`destination = "http://nas.local"`, `destination = "nas.local"`, 1)
@@ -1383,7 +1585,7 @@ func TestLoadConfig_EachLegacyTargetBecomesItsOwnMachineAndRoute(t *testing.T) {
 		}
 	}
 
-	if cfg.Machines["alpha"].Config.MacAddress == cfg.Machines["beta"].Config.MacAddress {
+	if reflect.DeepEqual(cfg.Machines["alpha"].Config.Interfaces, cfg.Machines["beta"].Config.Interfaces) {
 		t.Error("machines should keep their own MAC addresses")
 	}
 }
@@ -2469,8 +2671,8 @@ func TestMigrateConfigFile_WritesAdoptableSidecar(t *testing.T) {
 	if sidecarRoute.Machine.Config.HealthCheck != legacyRoute.Machine.Config.HealthCheck {
 		t.Errorf("HealthCheck %q != %q", sidecarRoute.Machine.Config.HealthCheck, legacyRoute.Machine.Config.HealthCheck)
 	}
-	if sidecarRoute.Machine.Config.MacAddress != legacyRoute.Machine.Config.MacAddress {
-		t.Errorf("MacAddress %q != %q", sidecarRoute.Machine.Config.MacAddress, legacyRoute.Machine.Config.MacAddress)
+	if !reflect.DeepEqual(sidecarRoute.Machine.Config.Interfaces, legacyRoute.Machine.Config.Interfaces) {
+		t.Errorf("Interfaces %+v != %+v", sidecarRoute.Machine.Config.Interfaces, legacyRoute.Machine.Config.Interfaces)
 	}
 }
 
@@ -2638,7 +2840,7 @@ func TestEndpointHealthChecker_Check_Healthy(t *testing.T) {
 	defer backend.Close()
 
 	hc := NewEndpointHealthChecker(noopLogger{}, RealClock{})
-	result := hc.Check(context.Background(), backend.URL+"/health", "test")
+	result := hc.Check(context.Background(), backend.URL+"/health", "", "test")
 	if !result {
 		t.Error("expected Check to return true for 200 response")
 	}
@@ -2651,15 +2853,32 @@ func TestEndpointHealthChecker_Check_Unhealthy(t *testing.T) {
 	defer backend.Close()
 
 	hc := NewEndpointHealthChecker(noopLogger{}, RealClock{})
-	result := hc.Check(context.Background(), backend.URL+"/health", "test")
+	result := hc.Check(context.Background(), backend.URL+"/health", "", "test")
 	if result {
 		t.Error("expected Check to return false for 500 response")
 	}
 }
 
+func TestEndpointHealthChecker_Check_SendsTheGivenHost(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "models.home.com" {
+			w.WriteHeader(404)
+		}
+	}))
+	defer backend.Close()
+
+	hc := NewEndpointHealthChecker(noopLogger{}, RealClock{})
+	if !hc.Check(context.Background(), backend.URL+"/health", "models.home.com", "test") {
+		t.Error("expected the check to reach the backend as models.home.com")
+	}
+	if hc.Check(context.Background(), backend.URL+"/health", "", "test") {
+		t.Error("an empty host should leave the URL's own host in place")
+	}
+}
+
 func TestEndpointHealthChecker_Check_ConnectionRefused(t *testing.T) {
 	hc := NewEndpointHealthChecker(noopLogger{}, RealClock{})
-	result := hc.Check(context.Background(), "http://127.0.0.1:19998/health", "test")
+	result := hc.Check(context.Background(), "http://127.0.0.1:19998/health", "", "test")
 	if result {
 		t.Error("expected Check to return false for refused connection")
 	}
@@ -2687,19 +2906,19 @@ func TestHealthChecker_Check_TCPScheme(t *testing.T) {
 
 	hc := NewEndpointHealthChecker(noopLogger{}, RealClock{})
 
-	if !hc.Check(context.Background(), "tcp://"+listener.Addr().String(), "test") {
+	if !hc.Check(context.Background(), "tcp://"+listener.Addr().String(), "", "test") {
 		t.Error("expected a listening socket to be reported healthy")
 	}
 
 	listener.Close()
-	if hc.Check(context.Background(), "tcp://"+listener.Addr().String(), "test") {
+	if hc.Check(context.Background(), "tcp://"+listener.Addr().String(), "", "test") {
 		t.Error("expected a closed socket to be reported unhealthy")
 	}
 }
 
 func TestHealthChecker_Check_TCPSchemeRejectsGarbageAddress(t *testing.T) {
 	hc := NewEndpointHealthChecker(noopLogger{}, RealClock{})
-	if hc.Check(context.Background(), "tcp://", "test") {
+	if hc.Check(context.Background(), "tcp://", "", "test") {
 		t.Error("expected an empty tcp address to be unhealthy")
 	}
 }
@@ -2850,6 +3069,194 @@ func TestWaitForWake_Timeout(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("test timed out waiting for waitForWake to return")
 	}
+}
+
+// giveSecondInterface adds a Wi-Fi interface on another subnet to the test machine.
+func giveSecondInterface(tp *testProxy) {
+	tp.machine.Config.Interfaces = append(tp.machine.Config.Interfaces,
+		WOLInterface{MacAddress: "AA:BB:CC:DD:EE:02", BroadcastIP: "192.168.20.255"})
+}
+
+func TestSendWOL_ReachesEveryInterface(t *testing.T) {
+	tp := newTestProxy(t, nil)
+	giveSecondInterface(tp)
+
+	if err := tp.svc.sendWOL(tp.machine); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := []wolCall{
+		{"AA:BB:CC:DD:EE:FF", "255.255.255.255", 9},
+		{"AA:BB:CC:DD:EE:02", "192.168.20.255", 9},
+	}
+	if got := tp.wol.sentCalls(); !reflect.DeepEqual(got, want) {
+		t.Errorf("WOL calls = %+v, want %+v", got, want)
+	}
+}
+
+func TestSendWOL_OneFailingInterfaceDoesNotStopTheOthers(t *testing.T) {
+	// The wired interface is unreachable; the Wi-Fi one may still wake the box.
+	tp := newTestProxy(t, nil)
+	giveSecondInterface(tp)
+	tp.wol.errFor = map[string]error{"AA:BB:CC:DD:EE:FF": fmt.Errorf("network is unreachable")}
+
+	if err := tp.svc.sendWOL(tp.machine); err != nil {
+		t.Fatalf("one packet went out, so the wake should carry on, got: %v", err)
+	}
+	if got := tp.wol.callCount(); got != 2 {
+		t.Errorf("WOL calls = %d, want 2: the second interface must still be tried", got)
+	}
+}
+
+// unreachableInterfaceReports counts the log lines about the failing interface.
+func unreachableInterfaceReports(logger *recordingLogger) int {
+	return strings.Count(logger.all(), "AA:BB:CC:DD:EE:FF")
+}
+
+func TestSendWOL_UnreachableInterfaceIsLoggedOncePerWake(t *testing.T) {
+	// Packets are resent every 500ms for the whole timeout. An interface that is
+	// down would otherwise fill the log with the same line.
+	tp := newTestProxy(t, nil)
+	giveSecondInterface(tp)
+	tp.wol.errFor = map[string]error{"AA:BB:CC:DD:EE:FF": fmt.Errorf("network is unreachable")}
+	logger := &recordingLogger{}
+	tp.svc.logger = logger
+
+	for i := 0; i < 3; i++ {
+		if err := tp.svc.sendWOL(tp.machine); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+
+	if got := unreachableInterfaceReports(logger); got != 1 {
+		t.Errorf("unreachable interface logged %d times over three sends, want 1:\n%s", got, logger.all())
+	}
+	if !strings.Contains(logger.all(), "network is unreachable") {
+		t.Errorf("the log should say why the interface failed, got:\n%s", logger.all())
+	}
+}
+
+func TestWakeAndWait_ReportsAnUnreachableInterfaceAgainOnTheNextWake(t *testing.T) {
+	// "Once" is per wake: a later wake is a new event, and the interface may have
+	// been fixed and broken again in between. The wake is detached from the
+	// request, so each generation is run out with the fake clock instead of
+	// being cut short by a client that leaves.
+	tp := newTestProxy(t, nil)
+	giveSecondInterface(tp)
+	tp.health.setResult(false)
+	tp.wol.errFor = map[string]error{"AA:BB:CC:DD:EE:FF": fmt.Errorf("network is unreachable")}
+	logger := &recordingLogger{}
+	tp.svc.logger = logger
+	// A short wake timeout keeps each generation short. The wireless interface
+	// still sends, so the first burst is not a fail-fast and the wake runs to
+	// its timeout.
+	tp.machine.Config.WakeTimeout = 2 * time.Second
+
+	for i := 0; i < 2; i++ {
+		done := make(chan error, 1)
+		go func() { done <- tp.svc.wakeAndWait(context.Background(), tp.machine) }()
+
+		// Round one of the burst goes out (the wired interface fails and is
+		// logged once, the wireless one is sent), then the clock runs the wake
+		// out to its timeout.
+		baseline := tp.wol.callCount()
+		tp.wol.waitForCalls(t, baseline+2, 5*time.Second)
+		tp.clock.Advance(2*time.Second + time.Millisecond)
+
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "timeout") {
+				t.Errorf("wake %d: expected the wake timeout, got: %v", i+1, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("wake %d did not finish", i+1)
+		}
+	}
+
+	if got := unreachableInterfaceReports(logger); got != 2 {
+		t.Errorf("unreachable interface logged %d times over two wakes, want 2:\n%s", got, logger.all())
+	}
+}
+
+func TestSendWOL_FailsWhenNoInterfaceCouldBeReached(t *testing.T) {
+	tp := newTestProxy(t, nil)
+	giveSecondInterface(tp)
+	tp.wol.err = fmt.Errorf("network is unreachable")
+
+	err := tp.svc.sendWOL(tp.machine)
+	if err == nil {
+		t.Fatal("expected an error when no packet went out")
+	}
+	for _, mac := range []string{"AA:BB:CC:DD:EE:FF", "AA:BB:CC:DD:EE:02"} {
+		if !strings.Contains(err.Error(), mac) {
+			t.Errorf("error %q does not name the interface %s", err, mac)
+		}
+	}
+}
+
+func TestSendWOL_MachineWithoutInterfaces(t *testing.T) {
+	tp := newTestProxy(t, nil)
+	tp.machine.Config.Interfaces = nil
+
+	err := tp.svc.sendWOL(tp.machine)
+	if err == nil || !strings.Contains(err.Error(), testMachineName) {
+		t.Errorf("expected an error naming the machine, got: %v", err)
+	}
+}
+
+func TestWakeAndWait_FailsWhenNoWOLPacketCouldBeSent(t *testing.T) {
+	// Every send fails: the first burst is the fail-fast gate, so the wake
+	// ends with the send failure instead of running out its timeout. The wake
+	// is detached from the request, so it is run here with the fake clock.
+	tp := newTestProxy(t, nil)
+	tp.health.setResult(false)
+	tp.wol.err = fmt.Errorf("network is unreachable")
+
+	done := make(chan error, 1)
+	go func() { done <- tp.svc.wakeAndWait(context.Background(), tp.machine) }()
+
+	// The burst is wol_burst_count packets 500ms apart: three rounds with two
+	// interval waits between them.
+	tp.clock.BlockUntil(2)
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.clock.BlockUntil(3)
+	tp.clock.Advance(500 * time.Millisecond)
+
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "network is unreachable") {
+			t.Errorf("expected the send failure, got: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wake did not fail after the first burst sent nothing")
+	}
+}
+
+func TestWaitForWake_RetransmitsToEveryInterface(t *testing.T) {
+	tp := newTestProxy(t, nil)
+	giveSecondInterface(tp)
+	tp.health.setResult(false)
+
+	result := make(chan error, 1)
+	go func() {
+		result <- tp.svc.waitForWake(context.Background(), tp.machine, 0)
+	}()
+
+	// The wake registers its timeout and the first burst interval; the burst
+	// then sends to every interface, half a second apart.
+	tp.clock.BlockUntil(2)
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.wol.waitForCalls(t, 4, 5*time.Second)
+
+	calls := tp.wol.sentCalls()
+	if calls[0].mac == calls[1].mac {
+		t.Errorf("one round should reach both interfaces, got %+v", calls)
+	}
+
+	// Let the burst finish and the wake time out so the goroutine exits cleanly.
+	tp.clock.BlockUntil(3)
+	tp.clock.Advance(tp.svc.config.Timeout + time.Millisecond)
+	<-result
 }
 
 // TestWaitForWake_WOLRetransmission checks that each cycle re-sends a full
@@ -3186,6 +3593,84 @@ func TestHandleRequest_HealthyTarget(t *testing.T) {
 	tp.machine.mu.RUnlock()
 	if !activity.Equal(tp.clock.Now()) {
 		t.Errorf("expected LastActivity refreshed to %v, got %v", tp.clock.Now(), activity)
+	}
+}
+
+// hostSeenByBackend sends one request for testHostname through the proxy and
+// returns the Host header the backend received.
+func hostSeenByBackend(t *testing.T, preserveHost bool) (seen, destination string) {
+	t.Helper()
+	hosts := make(chan string, 1)
+	tp := newTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hosts <- r.Host
+	}))
+	tp.route.PreserveHost = preserveHost
+	tp.machine.mu.Lock()
+	tp.machine.IsHealthy = true
+	tp.machine.LastCheck = tp.clock.Now()
+	tp.machine.mu.Unlock()
+
+	proxy := httptest.NewServer(http.HandlerFunc(tp.svc.handleRequest))
+	defer proxy.Close()
+
+	resp := doRequest(t, proxy.URL)
+	resp.Body.Close()
+
+	return <-hosts, strings.TrimPrefix(tp.backend.URL, "http://")
+}
+
+func TestHandleRequest_RewritesHostToTheDestinationByDefault(t *testing.T) {
+	seen, destination := hostSeenByBackend(t, false)
+	if seen != destination {
+		t.Errorf("backend saw Host %q, want the destination's %q", seen, destination)
+	}
+}
+
+func TestHandleRequest_PreserveHostForwardsTheClientsHost(t *testing.T) {
+	seen, _ := hostSeenByBackend(t, true)
+	if seen != testHostname {
+		t.Errorf("backend saw Host %q, want the client's %q", seen, testHostname)
+	}
+}
+
+// readinessHostsSent sends one request to a route that is not yet ready and
+// returns the Host each readiness check was asked to send.
+func readinessHostsSent(t *testing.T, preserveHost bool) []string {
+	t.Helper()
+	tp := newTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	tp.route.PreserveHost = preserveHost
+
+	tp.machine.mu.Lock()
+	tp.machine.IsHealthy = true
+	tp.machine.LastCheck = tp.clock.Now()
+	tp.machine.mu.Unlock()
+
+	tp.route.mu.Lock()
+	tp.route.IsReady = false
+	tp.route.mu.Unlock()
+
+	tp.health.setResult(true)
+
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Host = testHostname
+	tp.svc.handleRequest(httptest.NewRecorder(), r)
+
+	return tp.health.checkedHosts()
+}
+
+func TestHandleRequest_ReadinessCheckUsesItsURLsHostByDefault(t *testing.T) {
+	hosts := readinessHostsSent(t, false)
+	if len(hosts) != 1 || hosts[0] != "" {
+		t.Errorf("readiness checks sent hosts %q, want one check with no override", hosts)
+	}
+}
+
+func TestHandleRequest_PreserveHostReadinessCheckSendsTheRouteHostname(t *testing.T) {
+	// The proxy behind doormouse picks the backend by Host, so a readiness check
+	// without it would test whatever its default site is.
+	hosts := readinessHostsSent(t, true)
+	if len(hosts) != 1 || hosts[0] != testHostname {
+		t.Errorf("readiness checks sent hosts %q, want one check as %q", hosts, testHostname)
 	}
 }
 
@@ -3601,7 +4086,7 @@ func TestEndpointHealthChecker_Check_Status300(t *testing.T) {
 	}))
 	defer backend.Close()
 	hc := NewEndpointHealthChecker(noopLogger{}, RealClock{})
-	if hc.Check(context.Background(), backend.URL+"/health", "test") {
+	if hc.Check(context.Background(), backend.URL+"/health", "", "test") {
 		t.Error("expected Check to return false for status 300 (>= 300 is unhealthy)")
 	}
 }
@@ -4299,5 +4784,37 @@ func TestBackgroundCheck_PeriodicTick_DowngradesToUnhealthy(t *testing.T) {
 	defer machine.mu.RUnlock()
 	if !machine.LastCheck.Equal(clock.Now()) {
 		t.Errorf("expected LastCheck advanced to %v, got %v", clock.Now(), machine.LastCheck)
+	}
+}
+
+func TestBackgroundChecks_PreserveHostRouteIsCheckedAsItsHostname(t *testing.T) {
+	machineUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	defer machineUp.Close()
+
+	// Stands in for a reverse proxy that only knows the route by name.
+	frontProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != testHostname {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer frontProxy.Close()
+
+	hc := NewEndpointHealthChecker(noopLogger{}, newManualClock(time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)))
+	machine := &Machine{Name: testMachineName, Config: &MachineConfig{HealthCheck: machineUp.URL}}
+	route := &Route{Name: testHostname, Machine: machine, Hostname: testHostname,
+		Destination: frontProxy.URL, HealthCheck: frontProxy.URL, PreserveHost: true}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hc.StartBackgroundChecks(ctx, map[string]*Machine{testMachineName: machine}, []*Route{route}, time.Minute)
+	if err := hc.WaitForInitialChecks(ctx); err != nil {
+		t.Fatalf("initial checks did not complete: %v", err)
+	}
+
+	route.mu.RLock()
+	ready := route.IsReady
+	route.mu.RUnlock()
+	if !ready {
+		t.Error("route should be ready: its check reaches the front proxy as its own hostname")
 	}
 }

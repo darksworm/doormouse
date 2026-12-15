@@ -3,7 +3,7 @@
 </h1>
 
 <p align="center">
-  <strong>A reverse proxy that wakes your servers when someone knocks.</strong>
+  <strong>A reverse proxy that wakes sleeping servers with Wake-on-LAN when someone knocks.</strong>
 </p>
 
 Most homelabs grow one machine that costs real money to run: a NAS with a stack
@@ -103,7 +103,7 @@ Point `photos.example.com` at the doormouse host, then open
 >
 > Because host networking does not remap ports, the proxy is reachable on
 > whatever `port` says. Set `port = ":80"` if you want the URL without a port, or
-> put doormouse behind a front proxy that terminates TLS.
+> put doormouse behind a [front proxy](#front-proxy) that terminates TLS.
 
 ## How it works
 
@@ -176,6 +176,43 @@ client unmodified, so there is no man-in-the-middle and no key substitution.
 > that was previously reachable only from your LAN now depends on where you run
 > the proxy. Bind it somewhere you trust.
 
+### Machines with several interfaces
+
+Some machines can be woken through more than one network interface: two wired
+ports, or a wired port plus Wi-Fi. doormouse cannot tell which one will work
+right now, so list them all. Every wake sends a magic packet to each interface.
+
+```toml
+[[machines]]
+name = "nas"
+broadcast_ip = "10.0.0.255"
+health_check = "tcp://nas.local:22"
+
+[[machines.interfaces]]
+mac_address = "7c:8b:ad:da:be:51"
+
+# Wi-Fi, on another subnet.
+[[machines.interfaces]]
+mac_address = "7c:8b:ad:da:be:52"
+broadcast_ip = "10.0.20.255"
+```
+
+An interface uses the machine's `broadcast_ip` unless it sets its own. Use
+`[[machines.interfaces]]` in place of the machine's `mac_address`, not next to
+it. A machine with one interface can keep the plain `mac_address` form.
+
+Put the `[[machines.interfaces]]` blocks below the machine's other keys. TOML
+reads any key that follows one as part of that interface.
+
+The wake carries on as long as one packet goes out. An interface that cannot be
+reached is logged and skipped.
+
+> [!NOTE]
+> A second `broadcast_ip` only helps if the doormouse host can reach that
+> subnet. Magic packets do not route, so it needs an interface there too.
+> Waking over Wi-Fi also depends on the card. Many only wake from suspend, not
+> from poweroff. Test yours before you depend on it.
+
 ## Names and DNS
 
 doormouse deals with two kinds of name, resolved in two different places.
@@ -214,6 +251,20 @@ name that only exists while the host is up cannot be used to wake it. Give the
 machine a DHCP reservation and a static DNS entry, or write the IP straight into
 the config.
 
+### Names on the near side
+
+By default doormouse logs only the client's IP. Set `client_hostname_lookup =
+true` to also log the client's hostname. doormouse gets it with a reverse-DNS
+(PTR) lookup, so the request log shows which machine or service sent the
+traffic.
+
+Lookups are best-effort and cached: hits for 30 minutes, failures for 2.
+Concurrent requests from the same uncached IP share one lookup.
+
+> [!WARNING]
+> The lookup is synchronous. On a cache miss, doormouse waits up to one second
+> for it before it logs the request and forwards it. That is why the setting is
+> opt-in. Leave it off if your network has no PTR records or slow DNS.
 ## Liveness and readiness
 
 There are two `health_check` fields and they answer different questions.
@@ -258,8 +309,12 @@ runs each wake as one background operation per machine:
   that has simply gone stale is not proof the machine is down, and an awake
   machine is confirmed without any magic packets or startup wait.
 - If that check fails, a burst of `wol_burst_count` magic packets (default 3,
-  500ms apart) is sent, then doormouse waits `startup_time` before the next
-  health check - a machine that was just woken cannot answer one yet.
+  500ms apart) is sent - every packet to every interface the machine lists -
+  then doormouse waits `startup_time` before the next health check - a machine
+  that was just woken cannot answer one yet. The first burst is also the
+  fail-fast gate: if no packet could be sent to any interface, waiting cannot
+  help and the wake fails at once. A later burst that fails to send is logged
+  and the wait goes on - packets already delivered may still boot the machine.
 - After that, each cycle re-sends the burst and waits again. The wait halves
   each cycle (30s, 15s, 7.5s, ... down to 500ms) so the boot is spotted quickly,
   or stays fixed at `wake_health_check_interval` if you prefer predictable
@@ -341,6 +396,120 @@ shutdown_http_method = "POST"   # optional, defaults to POST
 shutdown_http_ok_status = 202   # optional, defaults to any 2xx
 ```
 
+## Front proxy
+
+doormouse does one job. It wakes machines when traffic arrives and puts them to
+sleep when it stops. Everything else is left to a reverse proxy in front of it,
+such as nginx, Caddy or Traefik. That covers TLS, authentication, rate limits,
+compression and caching. This is the recommended setup:
+
+```text
+client -> front proxy (TLS, auth, cache, ...) -> doormouse -> machine
+```
+
+Two settings matter on the front proxy:
+
+- **Pass the `Host` header through.** doormouse picks the route from it.
+- **Wait longer than doormouse's `timeout`.** The first request after a sleep
+  waits for the machine to boot. nginx gives up after 60 seconds by default, so
+  raise `proxy_read_timeout` if your `timeout` is longer than that.
+
+### Caching static content
+
+Some content does not need the machine at all: static assets, a landing page, a
+model list. A caching front proxy can serve it while the machine sleeps. With
+nginx:
+
+```nginx
+proxy_cache_path /var/cache/nginx/doormouse keys_zone=doormouse:10m
+                 max_size=1g inactive=30d;
+
+server {
+    listen 80;
+    server_name files.home.com;
+
+    location / {
+        proxy_pass http://doormouse-host:8080;
+        proxy_set_header Host $host;
+        proxy_read_timeout 90s;
+    }
+
+    location /assets/ {
+        proxy_pass http://doormouse-host:8080;
+        proxy_set_header Host $host;
+        proxy_read_timeout 90s;
+
+        proxy_cache doormouse;
+        proxy_cache_valid 200 1d;
+        proxy_cache_use_stale error timeout updating http_502 http_503 http_504;
+        proxy_cache_background_update on;
+        proxy_cache_lock on;
+
+        # Keep logged-in requests out of the cache.
+        proxy_no_cache $http_authorization $http_cookie;
+        proxy_cache_bypass $http_authorization $http_cookie;
+    }
+}
+```
+
+What happens to a request under `/assets/`:
+
+| Cache state | Response | Machine |
+| --- | --- | --- |
+| Fresh | Served from the cache. doormouse never sees the request. | Stays asleep. |
+| Stale | Served from the cache at once. nginx then refreshes it in the background. | Woken by the refresh. |
+| Missing | Sent through doormouse, as usual. | Woken. |
+
+So `proxy_cache_valid` is how long an asset can be served without waking the
+machine. Set `inactive` at least that long. nginx deletes entries nobody has
+asked for within `inactive`, even fresh ones, and the default is only 10
+minutes.
+
+nginx follows the backend's `Cache-Control` and `Expires` headers over
+`proxy_cache_valid`. By default it also skips responses that set a cookie. Any
+proxy that can serve stale content while it refreshes, such as Varnish, works
+the same way.
+
+### A proxy behind doormouse
+
+The machine you wake may run its own reverse proxy. It picks a service by the
+`Host` header, and listens on one port for all of them:
+
+```text
+client -> front proxy -> doormouse -> proxy on the machine -> service
+```
+
+By default doormouse sets `Host` to the host in `destination`. Here that is the
+machine's address, so the proxy on the machine cannot tell which service you
+want. Set `preserve_host` on the route to pass the client's `Host` through
+instead:
+
+```toml
+[[routes]]
+machine = "server"
+hostname = "models.home.com"
+destination = "http://192.168.1.230"
+preserve_host = true
+```
+
+Now `destination` needs no service port. The proxy on the machine handles that.
+
+The route's readiness check sends the same `Host`, so it reaches the right
+service too. The default check only dials port 80. That passes as soon as the
+proxy on the machine is up, even if the service behind it is still starting. Give
+the route an HTTP `health_check` to wait for the service itself:
+
+```toml
+health_check = "http://192.168.1.230/health"
+```
+
+`preserve_host` works on HTTP routes only. A TCP route has no `Host` header.
+
+> [!NOTE]
+> `preserve_host` changes the `Host` header only. With an `https://`
+> destination or health check, the TLS name still comes from the URL. So the
+> proxy on the machine must accept that name, or use plain `http://` on the LAN.
+
 ## Config validation
 
 doormouse validates the config at startup and refuses to run on a bad one, rather
@@ -352,8 +521,13 @@ than starting and misbehaving later. It rejects:
   need an absolute `http://` or `https://` URL. A schemeless value such as
   `nas.local:2283` parses as a URL scheme named `nas.local` and would otherwise
   502 every request with nothing in the logs.
+- **`preserve_host` on a TCP route.** Raw TCP has no `Host` header to keep.
 - **A `health_check` the checker cannot dispatch on.** It must start with
   `tcp://`, `http://` or `https://`.
+- **A `mac_address` that is not a MAC address.** The typo would otherwise show
+  up only when the machine fails to wake.
+- **A machine with both `mac_address` and `[[machines.interfaces]]`**, or an
+  interface with no `mac_address` or no `broadcast_ip` to use.
 - **Any unrecognised key.** Typos used to decode silently to a zero value, which
   is the usual route to a missing health check.
 

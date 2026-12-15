@@ -26,7 +26,9 @@ import (
 
 // Interfaces for dependency injection
 type HealthChecker interface {
-	Check(ctx context.Context, endpoint string, source string) bool
+	// Check probes endpoint. A non-empty host replaces the Host header of an
+	// HTTP check; TCP checks ignore it.
+	Check(ctx context.Context, endpoint, host, source string) bool
 	StartBackgroundChecks(ctx context.Context, machines map[string]*Machine, routes []*Route, interval time.Duration)
 	WaitForInitialChecks(ctx context.Context) error
 	CloseIdleConnections()
@@ -112,6 +114,7 @@ type Config struct {
 	ServerReadTimeout     string         `toml:"server_read_timeout,omitempty"`
 	ServerWriteTimeout    string         `toml:"server_write_timeout,omitempty"`
 	ServerIdleTimeout     string         `toml:"server_idle_timeout,omitempty"`
+	ClientHostnameLookup  *bool          `toml:"client_hostname_lookup,omitempty"`
 	PollInterval          string         `toml:"poll_interval"`
 	HealthCheckInterval   string         `toml:"health_check_interval"`
 	HealthCacheDuration   string         `toml:"health_cache_duration"`
@@ -124,31 +127,40 @@ type Config struct {
 
 // MachineEntry is a [[machines]] block as written in the config file.
 type MachineEntry struct {
-	Name                    string `toml:"name"`
-	MacAddress              string `toml:"mac_address,omitempty"`
-	BroadcastIP             string `toml:"broadcast_ip,omitempty"`
-	WolPort                 int    `toml:"wol_port,omitempty"`
-	WolBurstCount           int    `toml:"wol_burst_count,omitempty"`
-	WakeTimeout             string `toml:"wake_timeout,omitempty"`
-	WakeHealthCheckInterval string `toml:"wake_health_check_interval,omitempty"`
-	HealthCheck             string `toml:"health_check,omitempty"`
-	SSHHost                 string `toml:"ssh_host,omitempty"`
-	SSHUser                 string `toml:"ssh_user,omitempty"`
-	SSHKeyPath              string `toml:"ssh_key_path,omitempty"`
-	ShutdownCommand         string `toml:"shutdown_command,omitempty"`
-	ShutdownHTTPUrl         string `toml:"shutdown_http_url,omitempty"`
-	ShutdownHTTPMethod      string `toml:"shutdown_http_method,omitempty"`
-	ShutdownHTTPOKStatus    int    `toml:"shutdown_http_ok_status,omitempty"`
-	InactivityThreshold     string `toml:"inactivity_threshold,omitempty"`
+	Name                    string           `toml:"name"`
+	MacAddress              string           `toml:"mac_address,omitempty"`
+	BroadcastIP             string           `toml:"broadcast_ip,omitempty"`
+	WolPort                 int              `toml:"wol_port,omitempty"`
+	Interfaces              []InterfaceEntry `toml:"interfaces,omitempty"`
+	WolBurstCount           int              `toml:"wol_burst_count,omitempty"`
+	WakeTimeout             string           `toml:"wake_timeout,omitempty"`
+	WakeHealthCheckInterval string           `toml:"wake_health_check_interval,omitempty"`
+	HealthCheck             string           `toml:"health_check,omitempty"`
+	SSHHost                 string           `toml:"ssh_host,omitempty"`
+	SSHUser                 string           `toml:"ssh_user,omitempty"`
+	SSHKeyPath              string           `toml:"ssh_key_path,omitempty"`
+	ShutdownCommand         string           `toml:"shutdown_command,omitempty"`
+	ShutdownHTTPUrl         string           `toml:"shutdown_http_url,omitempty"`
+	ShutdownHTTPMethod      string           `toml:"shutdown_http_method,omitempty"`
+	ShutdownHTTPOKStatus    int              `toml:"shutdown_http_ok_status,omitempty"`
+	InactivityThreshold     string           `toml:"inactivity_threshold,omitempty"`
+}
+
+// InterfaceEntry is a [[machines.interfaces]] block as written in the config
+// file: one network interface that can wake the machine.
+type InterfaceEntry struct {
+	MacAddress  string `toml:"mac_address"`
+	BroadcastIP string `toml:"broadcast_ip,omitempty"`
 }
 
 // RouteEntry is a [[routes]] block as written in the config file.
 type RouteEntry struct {
-	Machine     string `toml:"machine"`
-	Hostname    string `toml:"hostname,omitempty"`
-	ListenPort  int    `toml:"listen_port,omitempty"`
-	Destination string `toml:"destination,omitempty"`
-	HealthCheck string `toml:"health_check,omitempty"`
+	Machine      string `toml:"machine"`
+	Hostname     string `toml:"hostname,omitempty"`
+	ListenPort   int    `toml:"listen_port,omitempty"`
+	Destination  string `toml:"destination,omitempty"`
+	HealthCheck  string `toml:"health_check,omitempty"`
+	PreserveHost bool   `toml:"preserve_host,omitempty"`
 }
 
 type Target struct {
@@ -172,8 +184,9 @@ type Target struct {
 // Machine is a host that is woken, health-checked and shut down as one unit,
 // however many routes point at it.
 type MachineConfig struct {
-	MacAddress              string
-	BroadcastIP             string
+	// Interfaces are the network interfaces a magic packet is sent to. Any one of
+	// them may be the one that can wake the box, so every wake tries them all.
+	Interfaces              []WOLInterface
 	WolPort                 int
 	WolBurstCount           int           // WOL packets per burst (1-10, 0 = default)
 	WakeTimeout             time.Duration // per-machine wake bound (0 = global timeout)
@@ -189,6 +202,13 @@ type MachineConfig struct {
 	InactivityThreshold     time.Duration
 }
 
+// WOLInterface is one network interface of a machine and the broadcast address
+// that reaches it.
+type WOLInterface struct {
+	MacAddress  string
+	BroadcastIP string
+}
+
 // Route is one way in to a machine.
 type Route struct {
 	Name        string
@@ -200,6 +220,9 @@ type Route struct {
 	// distinct from the machine's liveness check, which answers whether the box is
 	// up at all. Defaults to dialing Destination.
 	HealthCheck string
+	// PreserveHost forwards the client's Host header instead of the
+	// destination's, so a reverse proxy behind doormouse can route on it.
+	PreserveHost bool
 
 	IsReady   bool
 	LastCheck time.Time
@@ -209,6 +232,16 @@ type Route struct {
 // IsTCP reports whether this route is reached by its own listening socket rather
 // than by Host header. A route has a hostname or a listen port, never both.
 func (r *Route) IsTCP() bool { return r.ListenPort != 0 }
+
+// healthCheckHost is the Host header this route's readiness check sends. With
+// preserve_host the proxy behind doormouse routes on Host, so the check has to
+// ask for this route by name; otherwise the URL's own host is right.
+func (r *Route) healthCheckHost() string {
+	if r.PreserveHost {
+		return r.Hostname
+	}
+	return ""
+}
 
 // routing is the runtime routing model: machines and the routes that reach them.
 type routing struct {
@@ -227,6 +260,7 @@ type ProxyConfig struct {
 	ServerReadTimeout     time.Duration
 	ServerWriteTimeout    time.Duration
 	ServerIdleTimeout     time.Duration
+	ClientHostnameLookup  bool
 	PollInterval          time.Duration
 	HealthCheckInterval   time.Duration
 	HealthCacheDuration   time.Duration
@@ -248,7 +282,10 @@ type Machine struct {
 	wake         *wakeInfo // in-flight (or most recently completed) wake generation
 	LastActivity time.Time
 	openConns    int
-	mu           sync.RWMutex
+	// wolFailures holds the interfaces already reported as unreachable during
+	// the current wake, so a dead one is logged once and not on every resend.
+	wolFailures map[string]bool
+	mu          sync.RWMutex
 }
 
 // wakeInfo carries the completion state of one wake generation. The error is
@@ -324,11 +361,11 @@ func (h *EndpointHealthChecker) CloseIdleConnections() {
 	}
 }
 
-func (h *EndpointHealthChecker) Check(ctx context.Context, endpoint string, source string) bool {
+func (h *EndpointHealthChecker) Check(ctx context.Context, endpoint, host, source string) bool {
 	if address, ok := strings.CutPrefix(endpoint, tcpScheme); ok {
 		return h.checkTCP(ctx, address, source)
 	}
-	return h.checkHTTP(ctx, endpoint, source)
+	return h.checkHTTP(ctx, endpoint, host, source)
 }
 
 // checkTCP reports liveness by opening and immediately closing a connection. For
@@ -344,12 +381,14 @@ func (h *EndpointHealthChecker) checkTCP(ctx context.Context, address string, so
 	return true
 }
 
-func (h *EndpointHealthChecker) checkHTTP(ctx context.Context, endpoint string, source string) bool {
+func (h *EndpointHealthChecker) checkHTTP(ctx context.Context, endpoint, host, source string) bool {
 	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	if err != nil {
 		h.logger.Info("Health check (%s) failed for %s: %v", source, endpoint, err)
 		return false
 	}
+	// Empty leaves the URL's own host, which is what net/http sends by default.
+	req.Host = host
 
 	resp, err := h.client.Do(req)
 	if err != nil {
@@ -420,7 +459,7 @@ func (h *EndpointHealthChecker) performCheck(ctx context.Context, name string, m
 	checkCtx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
 	defer cancel()
 
-	healthy := h.Check(checkCtx, machine.Config.HealthCheck, "background")
+	healthy := h.Check(checkCtx, machine.Config.HealthCheck, "", "background")
 
 	machine.mu.Lock()
 	previousHealth := machine.IsHealthy
@@ -463,7 +502,7 @@ func (h *EndpointHealthChecker) checkRoutes(ctx context.Context, machine *Machin
 		}
 
 		checkCtx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
-		ready := h.Check(checkCtx, route.HealthCheck, "background")
+		ready := h.Check(checkCtx, route.HealthCheck, route.healthCheckHost(), "background")
 		cancel()
 
 		route.mu.Lock()
@@ -614,14 +653,17 @@ func (w *UDPWOLSender) createMagicPacket(mac net.HardwareAddr) []byte {
 
 // Main proxy service
 type ProxyService struct {
-	config        *ProxyConfig
-	healthChecker HealthChecker
-	wolSender     WOLSender
-	sshExecutor   SSHExecutor
-	logger        Logger
-	clock         Clock
+	config         *ProxyConfig
+	healthChecker  HealthChecker
+	wolSender      WOLSender
+	sshExecutor    SSHExecutor
+	clientResolver *clientResolver
+	logger         Logger
+	clock          Clock
 }
 
+// NewProxyService wires the configuration to the health checker, WOL sender and
+// SSH executor and returns the running proxy service.
 func NewProxyService(
 	config *ProxyConfig,
 	healthChecker HealthChecker,
@@ -631,12 +673,13 @@ func NewProxyService(
 	clock Clock,
 ) *ProxyService {
 	return &ProxyService{
-		config:        config,
-		healthChecker: healthChecker,
-		wolSender:     wolSender,
-		sshExecutor:   sshExecutor,
-		logger:        logger,
-		clock:         clock,
+		config:         config,
+		healthChecker:  healthChecker,
+		wolSender:      wolSender,
+		sshExecutor:    sshExecutor,
+		clientResolver: newClientResolver(config.ClientHostnameLookup),
+		logger:         logger,
+		clock:          clock,
 	}
 }
 
@@ -905,13 +948,272 @@ func (p *ProxyService) serveOn(server *http.Server, listener net.Listener) error
 // when there is one, so an X-Forwarded-For it set is reported alongside RemoteAddr
 // rather than in place of it. That header is written by the caller and is only as
 // trustworthy as the hop that wrote it — fine for reading logs, not for decisions.
-func clientAddr(r *http.Request) string {
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		return fmt.Sprintf("%s (forwarded for %s)", r.RemoteAddr, forwarded)
+// When the network provides PTR records and client_hostname_lookup is enabled,
+// the peer's reverse-DNS hostname is reported alongside the address as well.
+// That lookup is synchronous: on a cache miss it runs, for up to the resolver's
+// timeout, before this returns — so it delays the incoming-request log line and
+// the request itself. Hence the feature is opt-in.
+func (p *ProxyService) clientAddr(r *http.Request) string {
+	addr := r.RemoteAddr
+	if host, ok := p.clientResolver.resolve(clientIP(addr)); ok {
+		addr = fmt.Sprintf("%s (hostname: %s)", addr, host)
 	}
-	return r.RemoteAddr
+	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+		return fmt.Sprintf("%s (forwarded for %s)", addr, forwarded)
+	}
+	return addr
 }
 
+// clientIP extracts the bare IP from an "ip:port" remote address.
+func clientIP(remoteAddr string) string {
+	ip, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return remoteAddr
+	}
+	return ip
+}
+
+// clientResolver performs best-effort reverse DNS lookups for client IPs so
+// that incoming requests can be logged with the client's hostname when the
+// network provides PTR records. Results (including failures) are cached, so
+// each unique IP triggers at most one lookup per TTL window.
+//
+// A lookup is synchronous: on a cache miss resolve waits for it, bounded by
+// r.timeout, before returning. That wait sits in front of the incoming-request
+// log line and in front of forwarding the request, which is why the feature is
+// opt-in via client_hostname_lookup.
+type clientResolver struct {
+	enabled  bool
+	ttl      time.Duration // how long a successful lookup is trusted
+	negTTL   time.Duration // how long a failed lookup is remembered
+	timeout  time.Duration // max wait for a single lookup
+	resolver *net.Resolver // resolver used for the PTR lookups
+	lookupFn func(ip string, timeout time.Duration) (string, error)
+
+	// maxEntries is a hard ceiling on how many distinct IPs the cache holds.
+	maxEntries int
+
+	mu    sync.RWMutex
+	cache map[string]clientHostEntry
+	// order holds the cache keys oldest insertion first, so freeing a slot is
+	// a walk from the front rather than a scan of the whole map.
+	order []string
+	// inFlight has at most one lookup per IP; concurrent callers share it.
+	inFlight map[string]*clientLookup
+}
+
+// clientHostEntry is one remembered result for an IP.
+type clientHostEntry struct {
+	hostname   string // empty for failed lookups
+	resolvedAt time.Time
+}
+
+// clientLookup is a single in-flight reverse lookup. Concurrent resolvers that
+// ask for the same uncached IP wait on this instead of each starting their own
+// DNS work.
+type clientLookup struct {
+	wg   sync.WaitGroup
+	host string
+	err  error
+}
+
+// maxClientHostCacheEntries is the default hard cap on the number of distinct
+// client IPs the resolver remembers. It is a ceiling, not a target.
+const maxClientHostCacheEntries = 8192
+const maxClientHostLookups = 64
+
+// newClientResolver returns a resolver honouring the configured setting; with
+// enabled false it never looks anything up.
+func newClientResolver(enabled bool) *clientResolver {
+	r := &clientResolver{
+		enabled:    enabled,
+		ttl:        30 * time.Minute,
+		negTTL:     2 * time.Minute,
+		timeout:    time.Second,
+		resolver:   net.DefaultResolver,
+		maxEntries: maxClientHostCacheEntries,
+		cache:      make(map[string]clientHostEntry),
+		inFlight:   make(map[string]*clientLookup),
+	}
+	r.lookupFn = func(ip string, timeout time.Duration) (string, error) {
+		return lookupClientAddr(r.resolver, ip, timeout)
+	}
+	return r
+}
+
+// resolve returns the reverse DNS hostname for ip, or ("", false) when no name
+// is known (or when the resolver is disabled). On a cache miss it blocks while
+// the lookup runs, bounded by r.timeout; concurrent calls for the same IP share
+// that one lookup rather than each triggering their own.
+func (r *clientResolver) resolve(ip string) (string, bool) {
+	if !r.enabled || ip == "" {
+		return "", false
+	}
+	if host, ok := r.cached(ip); ok {
+		return host, host != ""
+	}
+
+	host, err := r.lookupOnce(ip)
+	if err != nil {
+		return "", false
+	}
+	return host, host != ""
+}
+
+// lookupOnce performs the lookup for ip, sharing one in-flight lookup between
+// all concurrent callers for that IP. The caller that started the lookup caches
+// its result, so the others find it cached instead of repeating it.
+func (r *clientResolver) lookupOnce(ip string) (string, error) {
+	r.mu.Lock()
+	if entry, ok := r.cache[ip]; ok && !r.entryExpired(entry, time.Now()) {
+		r.mu.Unlock()
+		return entry.hostname, nil
+	}
+	if call, ok := r.inFlight[ip]; ok {
+		r.mu.Unlock()
+		call.wg.Wait()
+		return call.host, call.err
+	}
+	if len(r.inFlight) >= maxClientHostLookups {
+		r.mu.Unlock()
+		return "", nil
+	}
+	call := &clientLookup{}
+	call.wg.Add(1)
+	r.inFlight[ip] = call
+	r.mu.Unlock()
+
+	host, err := r.lookupFn(ip, r.timeout)
+	if err != nil {
+		host = "" // a failed lookup is cached as "no hostname"
+	} else {
+		host = strings.TrimSuffix(host, ".") // drop FQDN trailing dot
+	}
+	call.host, call.err = host, err
+
+	// Publish the result before releasing anything: the cache entry exists
+	// before the in-flight marker disappears and before the waiters wake. In
+	// the other order a request arriving between the two steps found neither a
+	// cached result nor an in-flight lookup to join, and started a second DNS
+	// lookup for the same IP.
+	r.store(ip, host)
+
+	r.mu.Lock()
+	delete(r.inFlight, ip)
+	r.mu.Unlock()
+
+	call.wg.Done()
+	return host, err
+}
+
+// cached returns the remembered result for ip, and false when nothing is
+// cached for it or the entry has outlived the TTL that applies to it.
+func (r *clientResolver) cached(ip string) (string, bool) {
+	r.mu.RLock()
+	entry, ok := r.cache[ip]
+	r.mu.RUnlock()
+	if !ok {
+		return "", false
+	}
+	if r.entryExpired(entry, time.Now()) {
+		return "", false
+	}
+	return entry.hostname, true
+}
+
+// entryTTL is how long an entry is trusted. Failures are remembered for less
+// time than successes, so a network without PTR records is re-probed sooner
+// while still not being probed on every request.
+func (r *clientResolver) entryTTL(entry clientHostEntry) time.Duration {
+	if entry.hostname == "" {
+		return r.negTTL
+	}
+	return r.ttl
+}
+
+// entryExpired reports whether entry is older than the TTL that applies to it.
+func (r *clientResolver) entryExpired(entry clientHostEntry, now time.Time) bool {
+	return now.Sub(entry.resolvedAt) > r.entryTTL(entry)
+}
+
+// store remembers the result for ip. A new key may not push the cache past
+// r.maxEntries, so room is made for it first; updating an IP that is already
+// cached only replaces its value and never evicts another entry.
+func (r *clientResolver) store(ip, host string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := time.Now()
+	if _, exists := r.cache[ip]; exists {
+		r.cache[ip] = clientHostEntry{hostname: host, resolvedAt: now}
+		r.touchOrderLocked(ip)
+		return
+	}
+
+	r.makeRoomLocked(now)
+	r.cache[ip] = clientHostEntry{hostname: host, resolvedAt: now}
+	r.order = append(r.order, ip)
+}
+
+// touchOrderLocked moves an already-cached key to the back of the insertion
+// order, making it the most recently resolved entry. Caller holds r.mu.
+func (r *clientResolver) touchOrderLocked(ip string) {
+	for i, k := range r.order {
+		if k == ip {
+			r.order = append(r.order[:i], r.order[i+1:]...)
+			break
+		}
+	}
+	r.order = append(r.order, ip)
+}
+
+func (r *clientResolver) makeRoomLocked(now time.Time) {
+	if len(r.cache) < r.maxEntries {
+		return
+	}
+	retained := r.order[:0]
+	for _, key := range r.order {
+		entry, ok := r.cache[key]
+		if !ok || r.entryExpired(entry, now) {
+			delete(r.cache, key)
+			continue
+		}
+		retained = append(retained, key)
+	}
+	clear(r.order[len(retained):])
+	r.order = retained
+	for len(r.cache) >= r.maxEntries && len(r.order) > 0 {
+		oldest := r.order[0]
+		r.order = r.order[1:]
+		delete(r.cache, oldest)
+	}
+}
+
+// lookupClientAddr performs a reverse DNS (PTR) lookup through resolver, with
+// the deadline enforced by a context so a slow or unreachable DNS server gets
+// its lookup cancelled at the timeout instead of left running. The first
+// non-empty name in the answer wins; an empty answer is reported as an error.
+func lookupClientAddr(resolver *net.Resolver, ip string, timeout time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	names, err := resolver.LookupAddr(ctx, ip)
+	if err != nil {
+		return "", err
+	}
+	for _, name := range names {
+		if name != "" {
+			return name, nil
+		}
+	}
+	return "", fmt.Errorf("no PTR record for %s", ip)
+}
+
+// handleRequest serves one request on one route: it resolves the route, logs
+// where the request came from, and either proxies straight through or wakes the
+// machine first. Note that logging the client hostname can itself block on a
+// reverse-DNS lookup when client_hostname_lookup is enabled and the IP is not
+// cached yet.
 func (p *ProxyService) handleRequest(w http.ResponseWriter, r *http.Request) {
 	route := p.routeForRequest(r)
 
@@ -925,7 +1227,7 @@ func (p *ProxyService) handleRequest(w http.ResponseWriter, r *http.Request) {
 	machineName := machineState.Name
 
 	p.logger.Info("Incoming request for hostname: %s -> machine: %s, path: %s, client: %s",
-		r.Host, machineName, r.URL.Path, clientAddr(r))
+		r.Host, machineName, r.URL.Path, p.clientAddr(r))
 
 	// Check if we have fresh health data
 	cached, reason := p.healthCacheStatus(machineState)
@@ -1016,7 +1318,7 @@ func (p *ProxyService) waitForReady(ctx context.Context, route *Route) error {
 }
 
 func (p *ProxyService) markReadyIfHealthy(ctx context.Context, route *Route) bool {
-	if !p.healthChecker.Check(ctx, route.HealthCheck, "readiness") {
+	if !p.healthChecker.Check(ctx, route.HealthCheck, route.healthCheckHost(), "readiness") {
 		return false
 	}
 
@@ -1089,6 +1391,7 @@ func (p *ProxyService) wakeAndWait(ctx context.Context, machine *Machine) error 
 		machine.wakeGen++
 		machine.IsWaking = true
 		machine.LastActivity = p.clock.Now()
+		machine.wolFailures = nil
 		info = &wakeInfo{gen: machine.wakeGen, done: make(chan struct{})}
 		machine.wake = info
 		machine.mu.Unlock()
@@ -1157,6 +1460,60 @@ func (p *ProxyService) joinWake(ctx context.Context, machine *Machine, info *wak
 	}
 }
 
+// sendWOL sends a magic packet to every interface of the machine. The proxy
+// cannot know which interface is able to wake the box, so one that fails must
+// not stop the others: it is an error only when no packet went out at all.
+func (p *ProxyService) sendWOL(machine *Machine) error {
+	interfaces := machine.Config.Interfaces
+	if len(interfaces) == 0 {
+		return fmt.Errorf("machine %s has no mac_address to send a WOL packet to", machine.Name)
+	}
+
+	type failure struct {
+		iface WOLInterface
+		err   error
+	}
+	var failures []failure
+	for _, iface := range interfaces {
+		err := p.wolSender.SendWOL(iface.MacAddress, iface.BroadcastIP, machine.Config.WolPort)
+		if err != nil {
+			failures = append(failures, failure{iface, err})
+		}
+	}
+
+	if len(failures) == len(interfaces) {
+		errs := make([]error, 0, len(failures))
+		for _, f := range failures {
+			errs = append(errs, fmt.Errorf("%s: %w", f.iface.MacAddress, f.err))
+		}
+		return errors.Join(errs...)
+	}
+	for _, f := range failures {
+		p.reportWOLFailure(machine, f.iface, f.err)
+	}
+	return nil
+}
+
+// reportWOLFailure logs an interface that could not be sent a packet, once per
+// wake. Packets are resent every 500ms, and an interface that is unreachable now
+// will be unreachable on every one of them.
+func (p *ProxyService) reportWOLFailure(machine *Machine, iface WOLInterface, err error) {
+	machine.mu.Lock()
+	reported := machine.wolFailures[iface.MacAddress]
+	if !reported {
+		if machine.wolFailures == nil {
+			machine.wolFailures = make(map[string]bool)
+		}
+		machine.wolFailures[iface.MacAddress] = true
+	}
+	machine.mu.Unlock()
+
+	if !reported {
+		p.logger.Error("Failed to send WOL packet to interface %s of %s, carrying on with the others: %v",
+			iface.MacAddress, machine.Name, err)
+	}
+}
+
 // waitForWake brings the machine up. It first runs one health check before any
 // packet is sent: a stale health cache does not mean the machine is down, and a
 // machine that is already up should not pay for a burst and a startup quiet
@@ -1165,6 +1522,13 @@ func (p *ProxyService) joinWake(ctx context.Context, machine *Machine, info *wak
 // the full waitDuration, and only THEN perform a single health check. Checking
 // health immediately after a burst is pointless - the machine hasn't had time
 // to boot - so no check happens until the full wait has elapsed.
+//
+// Every packet of a burst goes to every interface of the machine (sendWOL):
+// the proxy cannot know which one wakes the box. The first burst is the
+// fail-fast gate: if not one packet could be sent to not one interface,
+// waiting cannot help and the wake fails at once. A burst that fails only
+// later is logged and the wait goes on - packets already delivered may still
+// boot the machine.
 //
 // The first loop wait starts at startup_time (a machine that just got its WOL
 // packet cannot answer a health check yet). The interval between subsequent
@@ -1206,7 +1570,7 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGe
 	// for an awake machine whose entry aged out fires a burst it does not need
 	// and then waits startup_time before looking - about 31s with the defaults,
 	// which is longer than most clients are willing to wait.
-	if p.healthChecker.Check(ctx, machine.Config.HealthCheck, "wake") {
+	if p.healthChecker.Check(ctx, machine.Config.HealthCheck, "", "wake") {
 		machine.mu.Lock()
 		machine.IsHealthy = true
 		machine.LastCheck = p.clock.Now()
@@ -1217,18 +1581,22 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGe
 		return nil
 	}
 
-	// sendWOLBurst sends burstCount WOL packets burstInterval apart. It
-	// returns early (with the cancellation cause) if the context is
-	// cancelled or the wake times out mid-burst.
-	sendWOLBurst := func() error {
+	// sendWOLBurst sends burstCount packets burstInterval apart, each one to
+	// every interface of the machine (sendWOL). It fails the wake only when
+	// the FIRST burst could not send a single packet to a single interface:
+	// nothing went out, so waiting cannot help. It returns early (with the
+	// cancellation cause) if the context is cancelled or the wake times out
+	// mid-burst.
+	sendWOLBurst := func(first bool) error {
+		sent := 0
+		var lastErr error
 		for i := 0; i < burstCount; i++ {
-			if err := p.wolSender.SendWOL(
-				machine.Config.MacAddress,
-				machine.Config.BroadcastIP,
-				machine.Config.WolPort,
-			); err != nil {
-				p.logger.Error("Failed to send WOL packet during burst: %v", err)
+			if err := p.sendWOL(machine); err != nil {
+				lastErr = err
+				p.logger.Error("Failed to send WOL packet during burst (%d/%d) to %s: %v",
+					i+1, burstCount, machine.Name, err)
 			} else {
+				sent++
 				p.logger.Info("Sent WOL burst packet %d/%d to %s",
 					i+1, burstCount, machine.Name)
 			}
@@ -1243,13 +1611,19 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGe
 				}
 			}
 		}
+		if first && sent == 0 {
+			return fmt.Errorf("no WOL packet could be sent to any interface of %s: %w",
+				machine.Name, lastErr)
+		}
 		return nil
 	}
 
+	firstBurst := true
 	for {
-		if err := sendWOLBurst(); err != nil {
+		if err := sendWOLBurst(firstBurst); err != nil {
 			return err
 		}
+		firstBurst = false
 
 		select {
 		case <-ctx.Done():
@@ -1260,7 +1634,7 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGe
 		case <-p.clock.After(waitDuration):
 		}
 
-		if p.healthChecker.Check(ctx, machine.Config.HealthCheck, "wake") {
+		if p.healthChecker.Check(ctx, machine.Config.HealthCheck, "", "wake") {
 			machine.mu.Lock()
 			machine.IsHealthy = true
 			machine.LastCheck = p.clock.Now()
@@ -1447,8 +1821,11 @@ func (p *ProxyService) proxyRequest(w http.ResponseWriter, r *http.Request, rout
 	originalDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		originalDirector(req)
-		// Set the Host header to the target's hostname from the URL
-		req.Host = targetURL.Host
+		// Set the Host header to the target's hostname from the URL, unless the
+		// route wants the client's Host passed through to a proxy behind us
+		if !route.PreserveHost {
+			req.Host = targetURL.Host
+		}
 
 		// Log request details including content length for debugging
 		contentLength := req.ContentLength
@@ -1478,7 +1855,9 @@ func (p *ProxyService) proxyRequest(w http.ResponseWriter, r *http.Request, rout
 	proxy.ServeHTTP(w, r)
 }
 
-// Config loader
+// LoadConfig reads and validates the TOML configuration file at filename,
+// filling in defaults for every optional setting, and returns the resolved
+// ProxyConfig.
 func LoadConfig(filename string, clock Clock) (*ProxyConfig, error) {
 	var config Config
 	meta, err := toml.DecodeFile(filename, &config)
@@ -1491,10 +1870,18 @@ func LoadConfig(filename string, clock Clock) (*ProxyConfig, error) {
 	// health check at all and no hint as to why. Refuse rather than run degraded.
 	if undecoded := meta.Undecoded(); len(undecoded) > 0 {
 		keys := make([]string, 0, len(undecoded))
+		hint := ""
 		for _, key := range undecoded {
 			keys = append(keys, key.String())
+			// TOML gives every key below a [[machines.interfaces]] header to that
+			// interface, so a machine key written after one lands here. The bare
+			// key name alone would send the operator hunting for a typo.
+			if strings.HasPrefix(key.String(), "machines.interfaces.") {
+				hint = "; an interface takes only mac_address and broadcast_ip, and any key below a " +
+					"[[machines.interfaces]] block belongs to that interface, so keep the machine's own keys above the first one"
+			}
 		}
-		return nil, fmt.Errorf("unknown key(s) in %s: %s", filename, strings.Join(keys, ", "))
+		return nil, fmt.Errorf("unknown key(s) in %s: %s%s", filename, strings.Join(keys, ", "), hint)
 	}
 
 	// Trim whitespace and handle optional SSL certificate fields
@@ -1588,6 +1975,14 @@ func LoadConfig(filename string, clock Clock) (*ProxyConfig, error) {
 		return nil, fmt.Errorf("invalid health_cache_duration: %w", err)
 	}
 
+	// client_hostname_lookup is optional; unset means disabled. Enabling it is
+	// an explicit opt-in because a cache miss delays the request log line and
+	// the request itself by up to the lookup timeout.
+	clientHostnameLookup := false
+	if config.ClientHostnameLookup != nil {
+		clientHostnameLookup = *config.ClientHostnameLookup
+	}
+
 	if len(config.Targets) > 0 && (len(config.Machines) > 0 || len(config.Routes) > 0) {
 		return nil, fmt.Errorf("config mixes the legacy [[targets]] format with [[machines]]/[[routes]]; use one or the other")
 	}
@@ -1644,6 +2039,7 @@ func LoadConfig(filename string, clock Clock) (*ProxyConfig, error) {
 		ServerReadTimeout:     serverReadTimeout,
 		ServerWriteTimeout:    serverWriteTimeout,
 		ServerIdleTimeout:     serverIdleTimeout,
+		ClientHostnameLookup:  clientHostnameLookup,
 		PollInterval:          pollInterval,
 		HealthCheckInterval:   healthCheckInterval,
 		HealthCacheDuration:   healthCacheDuration,
@@ -1738,6 +2134,59 @@ func dropUnsetIntKeys(encoded string) string {
 		kept = append(kept, line)
 	}
 	return strings.Join(kept, "\n")
+}
+
+// buildWOLInterfaces resolves the interfaces a machine is woken through. A machine
+// names them one of two ways: a single top-level mac_address, or a list of
+// [[machines.interfaces]] blocks. Both end up as the same list, so the wake path
+// never has to tell them apart.
+func buildWOLInterfaces(entry MachineEntry) ([]WOLInterface, error) {
+	if len(entry.Interfaces) == 0 {
+		if entry.MacAddress == "" {
+			return nil, nil
+		}
+		if _, err := net.ParseMAC(entry.MacAddress); err != nil {
+			return nil, fmt.Errorf("machine %s: invalid mac_address %q", entry.Name, entry.MacAddress)
+		}
+		return []WOLInterface{{MacAddress: entry.MacAddress, BroadcastIP: entry.BroadcastIP}}, nil
+	}
+
+	if entry.MacAddress != "" {
+		return nil, fmt.Errorf(
+			"machine %s sets both mac_address and [[machines.interfaces]]; move the mac_address into an interfaces block",
+			entry.Name)
+	}
+
+	interfaces := make([]WOLInterface, 0, len(entry.Interfaces))
+	seen := make(map[string]bool, len(entry.Interfaces))
+	for i, iface := range entry.Interfaces {
+		if iface.MacAddress == "" {
+			return nil, fmt.Errorf("machine %s: interface %d needs a mac_address", entry.Name, i+1)
+		}
+		mac, err := net.ParseMAC(iface.MacAddress)
+		if err != nil {
+			return nil, fmt.Errorf("machine %s: interface %d has an invalid mac_address %q", entry.Name, i+1, iface.MacAddress)
+		}
+		if seen[mac.String()] {
+			return nil, fmt.Errorf("machine %s lists the interface %s twice", entry.Name, iface.MacAddress)
+		}
+		seen[mac.String()] = true
+
+		// The machine's broadcast_ip is the default, so interfaces on the same
+		// subnet need not repeat it.
+		broadcastIP := iface.BroadcastIP
+		if broadcastIP == "" {
+			broadcastIP = entry.BroadcastIP
+		}
+		if broadcastIP == "" {
+			return nil, fmt.Errorf(
+				"machine %s: interface %s needs a broadcast_ip, either its own or the machine's",
+				entry.Name, iface.MacAddress)
+		}
+
+		interfaces = append(interfaces, WOLInterface{MacAddress: iface.MacAddress, BroadcastIP: broadcastIP})
+	}
+	return interfaces, nil
 }
 
 // migrateLegacyTargets translates [[targets]] blocks into the machines + routes
@@ -1913,11 +2362,15 @@ func buildMachinesAndRoutes(machineEntries []MachineEntry, routeEntries []RouteE
 				entry.Name, entry.WolBurstCount)
 		}
 
+		interfaces, err := buildWOLInterfaces(entry)
+		if err != nil {
+			return routing{}, err
+		}
+
 		machines[entry.Name] = &Machine{
 			Name: entry.Name,
 			Config: &MachineConfig{
-				MacAddress:              entry.MacAddress,
-				BroadcastIP:             entry.BroadcastIP,
+				Interfaces:              interfaces,
 				WolPort:                 entry.WolPort,
 				WolBurstCount:           entry.WolBurstCount,
 				WakeTimeout:             wakeTimeout,
@@ -1947,6 +2400,8 @@ func buildMachinesAndRoutes(machineEntries []MachineEntry, routeEntries []RouteE
 			return routing{}, fmt.Errorf("route for machine %q needs either a hostname or a listen_port", entry.Machine)
 		case entry.Hostname != "" && entry.ListenPort != 0:
 			return routing{}, fmt.Errorf("route %s sets both hostname and listen_port; a route is reached one way or the other", name)
+		case entry.ListenPort != 0 && entry.PreserveHost:
+			return routing{}, fmt.Errorf("route %s sets preserve_host, but a listen_port route forwards raw TCP and has no Host header", name)
 		}
 
 		if existing, exists := routesByHostname[entry.Hostname]; exists {
@@ -1983,12 +2438,13 @@ func buildMachinesAndRoutes(machineEntries []MachineEntry, routeEntries []RouteE
 		}
 
 		route := &Route{
-			Name:        name,
-			Machine:     machine,
-			Hostname:    entry.Hostname,
-			ListenPort:  entry.ListenPort,
-			Destination: entry.Destination,
-			HealthCheck: healthCheck,
+			Name:         name,
+			Machine:      machine,
+			Hostname:     entry.Hostname,
+			ListenPort:   entry.ListenPort,
+			Destination:  entry.Destination,
+			HealthCheck:  healthCheck,
+			PreserveHost: entry.PreserveHost,
 		}
 		routes = append(routes, route)
 		if route.IsTCP() {
