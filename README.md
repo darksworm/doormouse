@@ -317,30 +317,34 @@ runs each wake as one background operation per machine:
   and the wait goes on - packets already delivered may still boot the machine.
 - After that, each cycle re-sends the burst and waits again. The wait halves
   each cycle (30s, 15s, 7.5s, ... down to 500ms) so the boot is spotted quickly,
-  or stays fixed at `wake_health_check_interval` if you prefer predictable
-  polling.
+  or stays fixed at `wake_health_check_interval` - a fixed delay after each
+  burst, not a check interval - if you prefer predictable waits.
 - The whole wake is bounded by `wake_timeout` (default: the global `timeout`),
-  independent of any client's deadline.
+  independent of any client's deadline. Health probes die with that budget, no
+  burst starts once it is spent, and a quiet period that would run past the
+  deadline is cut short so a check can still land in time.
 - The wake is owned by the proxy, not by the request that triggered it: clients
   that time out or disconnect stop waiting, but the wake keeps running, the
   machine still gets confirmed, and later requests join the in-flight wake
   instead of firing another burst.
 
 ```toml
-startup_time = "30s"   # global quiet period before the first health check
-                       # Must be strictly less than each machine's effective wake
-                       # budget: its wake_timeout when set, otherwise the global
-                       # timeout. Setting it equal to that budget is rejected as a
-                       # configuration error - the quiet period would eat the whole
-                       # budget and the wake would time out before checking once.
-                       # Omit it and the default is derived from the tightest wake
-                       # budget in the config instead of a fixed 30s.
+startup_time = "30s"   # global quiet period before the first health check; it
+                       # starts after the first burst's last packet. Quiet period
+                       # + burst must fit strictly inside each machine's effective
+                       # wake budget (its wake_timeout when set, otherwise the
+                       # global timeout) - anything else is rejected as a
+                       # configuration error. Omit it and the default is derived
+                       # from the tightest wake budget in the config, leaving room
+                       # for the burst.
 
 [[machines]]
 name = "nas"
 wol_burst_count = 3            # 1-10; some NICs and switches drop a lone packet
 #wake_timeout = "2m"           # per-machine boot budget (default: global timeout)
-#wake_health_check_interval = "2s"  # fixed poll while waking (default: adaptive halving)
+#wake_health_check_interval = "2s"  # fixed delay after each burst before the next check - a new burst
+                       # goes out first, and its packets add ~1s. Clamped to >= 500ms.
+                       # Default: adaptive halving of startup_time.
 ```
 
 ## Idle shutdown

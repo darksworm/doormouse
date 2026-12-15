@@ -1,11 +1,12 @@
 port = ":8080"                  # Port to listen on for HTTP routes
 timeout = "1m"                  # How long to wait for a machine to wake / a route to become ready. 
                                 # Cannot be disabled with "0" or a negative value - it would time out immediately.
-startup_time = "30s"            # Quiet period after the first WOL packet before the first health check.
-                                # A machine that was just woken cannot answer a check yet. Must be strictly
-                                # less than the effective wake timeout (global timeout, or a machine's
-                                # wake_timeout) - equal to it is a configuration error. Omit this key and
-                                # the default is derived from the tightest wake budget in the config.
+startup_time = "30s"            # Quiet period after the first WOL burst before the first health check:
+                                # it starts when the burst's last packet goes out, not after the first.
+                                # Must be strictly less than the effective wake timeout (global timeout,
+                                # or a machine's wake_timeout) - equal to it is a configuration error.
+                                # Omit this key and the default is derived from the tightest wake budget
+                                # in the config, leaving room for the burst.
 request_header_timeout = "30s"  # How long to wait for request headers; 
                                 # Use a negative value (e.g. "-1s") to disable it outright.
                                 # "0" alone falls back to server_read_timeout - 
@@ -45,7 +46,9 @@ wol_burst_count = 3             # WOL packets per burst (1-10, default 3); set t
 
 # Optional per-machine wake behaviour (uncomment to override the defaults)
 #wake_timeout = "2m"            # How long to wait for THIS machine to boot (default: global timeout)
-#wake_health_check_interval = "2s"  # Fixed interval between health checks while waking (default: adaptive, halving from startup_time down to 500ms)
+#wake_health_check_interval = "2s"  # Fixed delay after each WOL burst before the next health check: a new
+                                # burst goes out first, and its packets add ~1s before this wait starts.
+                                # Values below 500ms are clamped. Default: adaptive halving.
 
 # Liveness: is the box up? Must not depend on any one service on it, or a crashed
 # service would have the proxy sending magic packets at a machine that is awake.
