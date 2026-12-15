@@ -2347,6 +2347,9 @@ func buildMachinesAndRoutes(machineEntries []MachineEntry, routeEntries []RouteE
 			if err != nil {
 				return routing{}, fmt.Errorf("invalid wake_timeout for machine %s: %w", entry.Name, err)
 			}
+			if wakeTimeout <= 0 {
+				return routing{}, fmt.Errorf("wake_timeout for machine %s must be positive, got %v", entry.Name, wakeTimeout)
+			}
 		}
 
 		var wakeHealthCheckInterval time.Duration

@@ -4382,6 +4382,14 @@ destination = "http://nas.local"
 		!strings.Contains(err.Error(), "invalid wake_timeout") {
 		t.Errorf("invalid wake_timeout must be rejected, got: %v", err)
 	}
+	if err := load(t, "", `wake_timeout = "0s"`); err == nil ||
+		!strings.Contains(err.Error(), "must be positive") {
+		t.Errorf("a zero wake_timeout must be rejected, got: %v", err)
+	}
+	if err := load(t, "", `wake_timeout = "-30s"`); err == nil ||
+		!strings.Contains(err.Error(), "must be positive") {
+		t.Errorf("a negative wake_timeout must be rejected, got: %v", err)
+	}
 	if err := load(t, "", `wake_health_check_interval = "nope"`); err == nil ||
 		!strings.Contains(err.Error(), "invalid wake_health_check_interval") {
 		t.Errorf("invalid wake_health_check_interval must be rejected, got: %v", err)
