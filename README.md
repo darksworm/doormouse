@@ -353,10 +353,11 @@ shutdown_http_ok_status = 202   # optional, defaults to any 2xx
 
 ## Timeouts
 
-`timeout` is the wake wait. It is how long doormouse waits for a machine to wake
-and for a route to become ready. It does not limit the request itself. Five
-other settings do that, for HTTP routes. All are optional. They go at the top level of
-`config.toml`, next to `timeout`. These are the defaults:
+`timeout` is the wake wait. It limits the wait for a machine to wake, and then
+separately the wait for a route to become ready. It does not limit the request
+itself. Five other settings limit the HTTP connection and the request. All are
+optional. They go at the top level of `config.toml`, next to `timeout`. These
+are the defaults:
 
 ```toml
 request_header_timeout  = "30s"
@@ -382,6 +383,9 @@ To turn one off:
   such as `"-1s"`. A `"0"` here falls back to `server_read_timeout`, so it
   turns the timeout off only when `server_read_timeout` is `"0"` too.
 
+With `ssl_certificate` set, clients can use HTTP/2. There the read and write
+timeouts end only the one request, not the whole connection.
+
 TCP routes do not use these settings. Once a TCP connection is through, its
 bytes flow with no time limit.
 
@@ -389,6 +393,8 @@ bytes flow with no time limit.
 
 `server_write_timeout` is a deadline, not an idle timer. Its clock starts when
 doormouse has read the request headers, so the wake wait counts against it.
+That wait can take up to `timeout` for the machine, and then up to `timeout`
+again for the route.
 When it runs out, doormouse cuts the response off, even while data is still
 flowing. With the default of 10 minutes, these end early:
 
@@ -414,7 +420,8 @@ server_write_timeout    = "30m"  # the whole response, wake included
 
 WebSockets are not affected. After a connection upgrades to a WebSocket, the
 server timeouts no longer apply to it. It stays open for as long as both ends
-keep it open.
+keep it open. If a WebSocket fails at once instead, see
+[Apps that check `Origin`](#apps-that-check-origin).
 
 ## Front proxy
 
@@ -530,7 +537,7 @@ health_check = "http://192.168.1.230/health"
 > destination or health check, the TLS name still comes from the URL. So the
 > proxy on the machine must accept that name, or use plain `http://` on the LAN.
 
-### Apps that check `Origin`
+## Apps that check `Origin`
 
 Some apps accept a WebSocket only when the browser's `Origin` header matches
 the `Host` header they receive. Some apps check form posts the same way, to
