@@ -351,6 +351,78 @@ shutdown_http_method = "POST"   # optional, defaults to POST
 shutdown_http_ok_status = 202   # optional, defaults to any 2xx
 ```
 
+## Timeouts
+
+`timeout` is the wake wait. It limits the wait for a machine to wake, and then
+separately the wait for a route to become ready. It does not limit the request
+itself. Five other settings limit the HTTP connection and the request. All are
+optional. They go at the top level of `config.toml`, next to `timeout`. These
+are the defaults:
+
+```toml
+request_header_timeout  = "30s"
+response_header_timeout = "1m"
+server_read_timeout     = "10m"
+server_write_timeout    = "10m"
+server_idle_timeout     = "120s"
+```
+
+| Setting | What it limits | When it runs out |
+| --- | --- | --- |
+| `request_header_timeout` | Reading the client's request headers. | doormouse closes the connection. |
+| `response_header_timeout` | The wait for the backend's response headers, after doormouse has sent it the whole request. | The client gets `502 Bad Gateway`. |
+| `server_read_timeout` | Reading the whole request, body included. The clock starts when the request starts to arrive. | The upload fails. |
+| `server_write_timeout` | The whole response. The clock starts when the request headers are read. | doormouse closes the connection, even in the middle of a response. |
+| `server_idle_timeout` | The wait for the next request on a keep-alive connection. | doormouse closes the idle connection. |
+
+To turn one off:
+
+- `response_header_timeout`, `server_read_timeout` and `server_write_timeout`:
+  set `"0"`.
+- `request_header_timeout` and `server_idle_timeout`: set a negative value,
+  such as `"-1s"`. A `"0"` here falls back to `server_read_timeout`, so it
+  turns the timeout off only when `server_read_timeout` is `"0"` too.
+
+With `ssl_certificate` set, clients can use HTTP/2. There the read and write
+timeouts end only the one request, not the whole connection.
+
+TCP routes do not use these settings. Once a TCP connection is through, its
+bytes flow with no time limit.
+
+### Long responses and streams
+
+`server_write_timeout` is a deadline, not an idle timer. Its clock starts when
+doormouse has read the request headers, so the wake wait counts against it.
+That wait can take up to `timeout` for the machine, and then up to `timeout`
+again for the route.
+When it runs out, doormouse cuts the response off, even while data is still
+flowing. With the default of 10 minutes, these end early:
+
+- **Server-Sent Events (SSE) streams**, such as live status feeds. Most clients
+  reconnect, so you see a reconnect every 10 minutes.
+- **Streamed LLM responses** and other long generations.
+- **Large downloads** over a slow link.
+
+To allow them, raise `server_write_timeout` or set it to `"0"`. The setting
+is global, so it applies to every HTTP route. Uploads work the same way with
+`server_read_timeout`: a large upload must finish before it runs out, wake
+time included.
+
+A backend that thinks for a long time before it answers needs two changes.
+Raise `response_header_timeout` above its thinking time, or doormouse returns
+`502`. Also keep `server_write_timeout` above that time, or the client gets a
+closed connection and no response at all:
+
+```toml
+response_header_timeout = "5m"   # the backend may think for 5 minutes
+server_write_timeout    = "30m"  # the whole response, wake included
+```
+
+WebSockets are not affected. After a connection upgrades to a WebSocket, the
+server timeouts no longer apply to it. It stays open for as long as both ends
+keep it open. If a WebSocket fails at once instead, see
+[Apps that check `Origin`](#apps-that-check-origin).
+
 ## Front proxy
 
 doormouse does one job. It wakes machines when traffic arrives and puts them to
@@ -464,6 +536,38 @@ health_check = "http://192.168.1.230/health"
 > `preserve_host` changes the `Host` header only. With an `https://`
 > destination or health check, the TLS name still comes from the URL. So the
 > proxy on the machine must accept that name, or use plain `http://` on the LAN.
+
+## Apps that check `Origin`
+
+Some apps accept a WebSocket only when the browser's `Origin` header matches
+the `Host` header they receive. Some apps check form posts the same way, to
+block cross-site requests. Go apps that use `gorilla/websocket` do this by
+default.
+
+By default, doormouse sets `Host` to the host in `destination`, but it passes
+`Origin` through unchanged. So the app sees `Origin: https://app.home.com`
+next to `Host: 192.168.1.230:9004`, and it rejects the socket. The page loads,
+but its live parts fail.
+
+Either of these fixes it:
+
+- **Set `preserve_host = true` on the route.** The app then gets the `Host`
+  that the browser sent, and it matches `Origin`. This works with a direct
+  service port too, so `destination` can keep its port:
+
+  ```toml
+  [[routes]]
+  machine = "server"
+  hostname = "app.home.com"
+  destination = "http://192.168.1.230:9004"
+  preserve_host = true
+  ```
+
+  If the app also checks `Host` against a list of allowed hosts, add the
+  public hostname to that list. A [front proxy](#front-proxy) must pass the
+  client's `Host` through.
+- **Add the public origin, such as `https://app.home.com`, to the app's allowed
+  origins**, if the app has that setting.
 
 ## Config validation
 
