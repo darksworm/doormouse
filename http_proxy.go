@@ -68,7 +68,6 @@ func (p *ProxyService) newBackendTransport() *http.Transport {
 		TLSHandshakeTimeout:   20 * time.Second,
 		ExpectContinueTimeout: 5 * time.Second,
 		MaxIdleConnsPerHost:   10,
-		// Disable compression to avoid issues with already compressed data
 		DisableCompression:    true,
 		ResponseHeaderTimeout: p.config.ResponseHeaderTimeout,
 		ReadBufferSize:        1024 * 1024,

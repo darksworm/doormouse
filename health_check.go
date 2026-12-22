@@ -9,7 +9,6 @@ import (
 	"time"
 )
 
-// Health checker: dispatches on the endpoint scheme — tcp:// dials, anything else is an HTTP GET
 type EndpointHealthChecker struct {
 	client           *http.Client
 	logger           Logger
@@ -49,9 +48,6 @@ func (h *EndpointHealthChecker) Check(ctx context.Context, endpoint, host, sourc
 	return h.checkHTTP(ctx, endpoint, host, source)
 }
 
-// checkTCP reports liveness by opening and immediately closing a connection. For
-// anything that is not an HTTP server — sshd being the motivating case — accepting
-// a connection is the only readiness signal there is.
 func (h *EndpointHealthChecker) checkTCP(ctx context.Context, address string, source string) bool {
 	conn, err := h.dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
@@ -68,7 +64,6 @@ func (h *EndpointHealthChecker) checkHTTP(ctx context.Context, endpoint, host, s
 		h.logger.Info("Health check (%s) failed for %s: %v", source, endpoint, err)
 		return false
 	}
-	// Empty leaves the URL's own host, which is what net/http sends by default.
 	req.Host = host
 
 	resp, err := h.client.Do(req)
@@ -109,7 +104,6 @@ func (h *EndpointHealthChecker) WaitForInitialChecks(ctx context.Context) error 
 }
 
 func (h *EndpointHealthChecker) backgroundCheck(ctx context.Context, name string, machine *Machine, routes []*Route, interval time.Duration) {
-	// Perform initial check
 	h.performCheck(ctx, name, machine, routes)
 	h.markInitialCheckDone(name)
 	h.initialWaitGroup.Done()
@@ -225,7 +219,6 @@ func (h *EndpointHealthChecker) checkRoute(ctx context.Context, machine *Machine
 	}
 }
 
-// routesTo returns the routes that reach the given machine.
 func routesTo(machine *Machine, routes []*Route) []*Route {
 	matched := make([]*Route, 0, len(routes))
 	for _, route := range routes {

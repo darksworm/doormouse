@@ -10,16 +10,6 @@ import (
 	"time"
 )
 
-// clientAddr describes where a request came from, for the log. RemoteAddr is the
-// peer that actually opened the connection, which is the fronting reverse proxy
-// when there is one, so an X-Forwarded-For it set is reported alongside RemoteAddr
-// rather than in place of it. That header is written by the caller and is only as
-// trustworthy as the hop that wrote it — fine for reading logs, not for decisions.
-// When the network provides PTR records and client_hostname_lookup is enabled,
-// the peer's reverse-DNS hostname is reported alongside the address as well.
-// That lookup is synchronous: on a cache miss it runs, for up to the resolver's
-// timeout, before this returns — so it delays the incoming-request log line and
-// the request itself. Hence the feature is opt-in.
 func (p *ProxyService) clientAddr(r *http.Request) string {
 	addr := r.RemoteAddr
 	if host, ok := p.clientResolver.resolve(clientIP(addr)); ok {
@@ -31,7 +21,6 @@ func (p *ProxyService) clientAddr(r *http.Request) string {
 	return addr
 }
 
-// clientIP extracts the bare IP from an "ip:port" remote address.
 func clientIP(remoteAddr string) string {
 	ip, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
@@ -40,57 +29,36 @@ func clientIP(remoteAddr string) string {
 	return ip
 }
 
-// clientResolver performs best-effort reverse DNS lookups for client IPs so
-// that incoming requests can be logged with the client's hostname when the
-// network provides PTR records. Results (including failures) are cached, so
-// each unique IP triggers at most one lookup per TTL window.
-//
-// A lookup is synchronous: on a cache miss resolve waits for it, bounded by
-// r.timeout, before returning. That wait sits in front of the incoming-request
-// log line and in front of forwarding the request, which is why the feature is
-// opt-in via client_hostname_lookup.
 type clientResolver struct {
 	enabled       bool
-	successTTL    time.Duration // how long a successful lookup is trusted
-	failureTTL    time.Duration // how long a failed lookup is remembered
-	lookupTimeout time.Duration // max wait for a single lookup
-	resolver      *net.Resolver // resolver used for the PTR lookups
+	successTTL    time.Duration
+	failureTTL    time.Duration
+	lookupTimeout time.Duration
+	resolver      *net.Resolver
 	lookupFn      func(ip string, timeout time.Duration) (string, error)
 
-	// maxEntries is a hard ceiling on how many distinct IPs the cache holds.
 	maxEntries int
 
-	mu    sync.RWMutex
-	cache map[string]clientHostEntry
-	// keysOldestFirst holds the cache keys oldest insertion first, so freeing a slot is
-	// a walk from the front rather than a scan of the whole map.
+	mu              sync.RWMutex
+	cache           map[string]clientHostEntry
 	keysOldestFirst []string
-	// inFlight has at most one lookup per IP; concurrent callers share it.
-	inFlight map[string]*clientLookup
+	inFlight        map[string]*clientLookup
 }
 
-// clientHostEntry is one remembered result for an IP.
 type clientHostEntry struct {
-	hostname   string // empty for failed lookups
+	hostname   string
 	resolvedAt time.Time
 }
 
-// clientLookup is a single in-flight reverse lookup. Concurrent resolvers that
-// ask for the same uncached IP wait on this instead of each starting their own
-// DNS work.
 type clientLookup struct {
 	wg   sync.WaitGroup
 	host string
 	err  error
 }
 
-// maxClientHostCacheEntries is the default hard cap on the number of distinct
-// client IPs the resolver remembers. It is a ceiling, not a target.
 const maxClientHostCacheEntries = 8192
 const maxClientHostLookups = 64
 
-// newClientResolver returns a resolver honouring the configured setting; with
-// enabled false it never looks anything up.
 func newClientResolver(enabled bool) *clientResolver {
 	r := &clientResolver{
 		enabled:       enabled,
@@ -108,10 +76,6 @@ func newClientResolver(enabled bool) *clientResolver {
 	return r
 }
 
-// resolve returns the reverse DNS hostname for ip, or ("", false) when no name
-// is known (or when the resolver is disabled). On a cache miss it blocks while
-// the lookup runs, bounded by r.timeout; concurrent calls for the same IP share
-// that one lookup rather than each triggering their own.
 func (r *clientResolver) resolve(ip string) (string, bool) {
 	if !r.enabled || ip == "" {
 		return "", false
@@ -173,8 +137,6 @@ func (r *clientResolver) cacheThenRelease(ip string, call *clientLookup) {
 	call.wg.Done()
 }
 
-// cached returns the remembered result for ip, and false when nothing is
-// cached for it or the entry has outlived the TTL that applies to it.
 func (r *clientResolver) cached(ip string) (string, bool) {
 	r.mu.RLock()
 	entry, ok := r.cache[ip]
@@ -188,9 +150,6 @@ func (r *clientResolver) cached(ip string) (string, bool) {
 	return entry.hostname, true
 }
 
-// entryTTL is how long an entry is trusted. Failures are remembered for less
-// time than successes, so a network without PTR records is re-probed sooner
-// while still not being probed on every request.
 func (r *clientResolver) entryTTL(entry clientHostEntry) time.Duration {
 	if entry.hostname == "" {
 		return r.failureTTL
@@ -198,14 +157,10 @@ func (r *clientResolver) entryTTL(entry clientHostEntry) time.Duration {
 	return r.successTTL
 }
 
-// entryExpired reports whether entry is older than the TTL that applies to it.
 func (r *clientResolver) entryExpired(entry clientHostEntry, now time.Time) bool {
 	return now.Sub(entry.resolvedAt) > r.entryTTL(entry)
 }
 
-// store remembers the result for ip. A new key may not push the cache past
-// r.maxEntries, so room is made for it first; updating an IP that is already
-// cached only replaces its value and never evicts another entry.
 func (r *clientResolver) store(ip, host string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -222,8 +177,6 @@ func (r *clientResolver) store(ip, host string) {
 	r.keysOldestFirst = append(r.keysOldestFirst, ip)
 }
 
-// touchOrderLocked moves an already-cached key to the back of the insertion
-// order, making it the most recently resolved entry. Caller holds r.mu.
 func (r *clientResolver) touchOrderLocked(ip string) {
 	for i, k := range r.keysOldestFirst {
 		if k == ip {
@@ -256,10 +209,6 @@ func (r *clientResolver) makeRoomLocked(now time.Time) {
 	}
 }
 
-// lookupClientAddr performs a reverse DNS (PTR) lookup through resolver, with
-// the deadline enforced by a context so a slow or unreachable DNS server gets
-// its lookup cancelled at the timeout instead of left running. The first
-// non-empty name in the answer wins; an empty answer is reported as an error.
 func lookupClientAddr(resolver *net.Resolver, ip string, timeout time.Duration) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

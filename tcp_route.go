@@ -11,18 +11,11 @@ import (
 	"time"
 )
 
-// A retried accept backs off between attempts, so a listener that is failing for a
-// reason we cannot fix does not spin a core while it recovers.
 const (
 	acceptRetryDelayMin = 5 * time.Millisecond
 	acceptRetryDelayMax = 1 * time.Second
 )
 
-// isTemporaryAcceptError reports whether an Accept failure is worth retrying. These
-// are conditions a listener recovers from unaided: a client that reset during the
-// handshake, or the process briefly out of descriptors or buffers. Anything else
-// means the listener is broken, and that has to reach the operator rather than
-// becoming a silent retry loop.
 func isTemporaryAcceptError(err error) bool {
 	return errors.Is(err, syscall.ECONNABORTED) ||
 		errors.Is(err, syscall.EMFILE) ||
