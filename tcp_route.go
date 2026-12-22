@@ -31,14 +31,8 @@ func isTemporaryAcceptError(err error) bool {
 		errors.Is(err, syscall.ENOMEM)
 }
 
-// serveTCPRoute accepts connections on listener and forwards each to the route's
-// destination, waking the machine first if it is asleep. It returns when ctx is
-// cancelled or the listener stops accepting.
 func (p *ProxyService) serveTCPRoute(ctx context.Context, listener net.Listener, route *Route) error {
-	go func() {
-		<-ctx.Done()
-		listener.Close()
-	}()
+	go closeListenerWhenDone(ctx, listener)
 
 	p.logger.Info("Listening on %s for machine %s -> %s",
 		listener.Addr(), route.Machine.Name, route.Destination)
@@ -46,62 +40,53 @@ func (p *ProxyService) serveTCPRoute(ctx context.Context, listener net.Listener,
 	delay := time.Duration(0)
 	for {
 		conn, err := listener.Accept()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			if !isTemporaryAcceptError(err) {
-				return fmt.Errorf("accept on %s failed: %w", listener.Addr(), err)
-			}
-
-			// Back off rather than spinning, and keep serving: this route failing
-			// hard would propagate to main and take every other route down with it.
-			if delay == 0 {
-				delay = acceptRetryDelayMin
-			} else {
-				delay *= 2
-			}
-			if delay > acceptRetryDelayMax {
-				delay = acceptRetryDelayMax
-			}
-			p.logger.Error("Accept on %s failed (%v), retrying in %v",
-				listener.Addr(), err, delay)
-
-			select {
-			case <-p.clock.After(delay):
-			case <-ctx.Done():
-				return nil
-			}
+		if err == nil {
+			delay = 0
+			go p.forwardTCPConn(ctx, conn, route)
 			continue
 		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if !isTemporaryAcceptError(err) {
+			return fmt.Errorf("accept on %s failed: %w", listener.Addr(), err)
+		}
 
-		delay = 0
-		go p.forwardTCPConn(ctx, conn, route)
+		delay = nextAcceptRetryDelay(delay)
+		p.logger.Error("Accept on %s failed (%v), retrying in %v",
+			listener.Addr(), err, delay)
+		if !p.waitForAcceptRetry(ctx, delay) {
+			return nil
+		}
 	}
 }
 
-// forwardTCPConn wakes the machine if needed, then splices the accepted connection
-// to the destination. The client is already connected while we wake, so it waits on
-// the upstream's protocol banner rather than on connect — an ssh client with a short
-// ConnectTimeout still gets through a slow wake.
+func closeListenerWhenDone(ctx context.Context, listener net.Listener) {
+	<-ctx.Done()
+	listener.Close()
+}
+
+func nextAcceptRetryDelay(previous time.Duration) time.Duration {
+	if previous == 0 {
+		return acceptRetryDelayMin
+	}
+	return min(2*previous, acceptRetryDelayMax)
+}
+
+func (p *ProxyService) waitForAcceptRetry(ctx context.Context, delay time.Duration) bool {
+	select {
+	case <-p.clock.After(delay):
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func (p *ProxyService) forwardTCPConn(ctx context.Context, client net.Conn, route *Route) {
 	defer client.Close()
 
-	machine := route.Machine
-	if cached, reason := p.healthCacheStatus(machine); !cached {
-		p.logger.Info("Machine %s appears down (%s), waking for %s", machine.Name, reason, route.Name)
-		if err := p.wakeAndWait(ctx, machine); err != nil {
-			p.logger.Error("Failed to wake machine %s for %s: %v", machine.Name, route.Name, err)
-			return
-		}
-	}
-
-	if cached, reason := p.readyCacheStatus(route); !cached {
-		p.logger.Info("Route %s not ready (%s), waiting before forwarding", route.Name, reason)
-		if err := p.waitForReady(ctx, route); err != nil {
-			p.logger.Error("Route %s did not become ready: %v", route.Name, err)
-			return
-		}
+	if !p.wakeForTCPRoute(ctx, route) || !p.waitForTCPRouteReady(ctx, route) {
+		return
 	}
 
 	dialer := net.Dialer{Timeout: p.config.Timeout}
@@ -112,6 +97,7 @@ func (p *ProxyService) forwardTCPConn(ctx context.Context, client net.Conn, rout
 	}
 	defer upstream.Close()
 
+	machine := route.Machine
 	machine.mu.Lock()
 	machine.LastActivity = p.clock.Now()
 	machine.mu.Unlock()
@@ -119,18 +105,44 @@ func (p *ProxyService) forwardTCPConn(ctx context.Context, client net.Conn, rout
 	machine.holdConnection()
 	defer func() { machine.releaseConnection(p.clock.Now()) }()
 
-	// Both directions must finish before the deferred closes run. A client that
-	// half-closes its write side — ssh and scp both do, once the request is sent —
-	// ends one direction while the response is still streaming back on the other.
+	spliceUntilBothDirectionsEnd(ctx, client, upstream)
+}
+
+func (p *ProxyService) wakeForTCPRoute(ctx context.Context, route *Route) bool {
+	machine := route.Machine
+	cached, reason := p.healthCacheStatus(machine)
+	if cached {
+		return true
+	}
+
+	p.logger.Info("Machine %s appears down (%s), waking for %s", machine.Name, reason, route.Name)
+	if err := p.wakeAndWait(ctx, machine); err != nil {
+		p.logger.Error("Failed to wake machine %s for %s: %v", machine.Name, route.Name, err)
+		return false
+	}
+	return true
+}
+
+func (p *ProxyService) waitForTCPRouteReady(ctx context.Context, route *Route) bool {
+	cached, reason := p.readyCacheStatus(route)
+	if cached {
+		return true
+	}
+
+	p.logger.Info("Route %s not ready (%s), waiting before forwarding", route.Name, reason)
+	if err := p.waitForReady(ctx, route); err != nil {
+		p.logger.Error("Route %s did not become ready: %v", route.Name, err)
+		return false
+	}
+	return true
+}
+
+func spliceUntilBothDirectionsEnd(ctx context.Context, client, upstream net.Conn) {
 	var copies sync.WaitGroup
 	copies.Add(2)
 	splice := func(dst, src net.Conn) {
 		defer copies.Done()
-		io.Copy(dst, src)
-		// Half-close so the peer sees EOF while the other direction still drains.
-		if conn, ok := dst.(*net.TCPConn); ok {
-			conn.CloseWrite()
-		}
+		copyThenHalfClose(dst, src)
 	}
 	go splice(upstream, client)
 	go splice(client, upstream)
@@ -144,5 +156,12 @@ func (p *ProxyService) forwardTCPConn(ctx context.Context, client net.Conn, rout
 	select {
 	case <-done:
 	case <-ctx.Done():
+	}
+}
+
+func copyThenHalfClose(dst, src net.Conn) {
+	io.Copy(dst, src)
+	if conn, ok := dst.(*net.TCPConn); ok {
+		conn.CloseWrite()
 	}
 }
