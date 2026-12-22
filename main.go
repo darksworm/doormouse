@@ -797,6 +797,10 @@ func buildMachinesAndRoutes(machineEntries []MachineEntry, routeEntries []RouteE
 			if err != nil {
 				return routing{}, fmt.Errorf("invalid inactivity_threshold for machine %s: %w", entry.Name, err)
 			}
+			if inactivityThreshold < 0 {
+				return routing{}, fmt.Errorf("machine %s: inactivity_threshold must not be negative, got %q; "+
+					"leave it out or set \"0s\" to never shut the machine down", entry.Name, entry.InactivityThreshold)
+			}
 		}
 
 		interfaces, err := buildWOLInterfaces(entry)

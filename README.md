@@ -312,7 +312,8 @@ doormouse suspends a machine when both conditions hold:
 The second condition matters. An `ssh` session is idle by nature, and a large
 upload can outlast the threshold. Neither should be cut off mid-flight.
 
-Omit the field, or set `"0s"`, to never shut the machine down.
+Omit the field, or set `"0s"`, to never shut the machine down. doormouse refuses
+to start with a negative value.
 
 > [!TIP]
 > An open `ssh` session holds the machine awake even while nothing is typed, so a
