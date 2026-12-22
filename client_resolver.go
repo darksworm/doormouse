@@ -50,12 +50,12 @@ func clientIP(remoteAddr string) string {
 // log line and in front of forwarding the request, which is why the feature is
 // opt-in via client_hostname_lookup.
 type clientResolver struct {
-	enabled    bool
-	successTTL time.Duration // how long a successful lookup is trusted
-	failureTTL time.Duration // how long a failed lookup is remembered
-	timeout    time.Duration // max wait for a single lookup
-	resolver   *net.Resolver // resolver used for the PTR lookups
-	lookupFn   func(ip string, timeout time.Duration) (string, error)
+	enabled       bool
+	successTTL    time.Duration // how long a successful lookup is trusted
+	failureTTL    time.Duration // how long a failed lookup is remembered
+	lookupTimeout time.Duration // max wait for a single lookup
+	resolver      *net.Resolver // resolver used for the PTR lookups
+	lookupFn      func(ip string, timeout time.Duration) (string, error)
 
 	// maxEntries is a hard ceiling on how many distinct IPs the cache holds.
 	maxEntries int
@@ -93,14 +93,14 @@ const maxClientHostLookups = 64
 // enabled false it never looks anything up.
 func newClientResolver(enabled bool) *clientResolver {
 	r := &clientResolver{
-		enabled:    enabled,
-		successTTL: 30 * time.Minute,
-		failureTTL: 2 * time.Minute,
-		timeout:    time.Second,
-		resolver:   net.DefaultResolver,
-		maxEntries: maxClientHostCacheEntries,
-		cache:      make(map[string]clientHostEntry),
-		inFlight:   make(map[string]*clientLookup),
+		enabled:       enabled,
+		successTTL:    30 * time.Minute,
+		failureTTL:    2 * time.Minute,
+		lookupTimeout: time.Second,
+		resolver:      net.DefaultResolver,
+		maxEntries:    maxClientHostCacheEntries,
+		cache:         make(map[string]clientHostEntry),
+		inFlight:      make(map[string]*clientLookup),
 	}
 	r.lookupFn = func(ip string, timeout time.Duration) (string, error) {
 		return lookupClientAddr(r.resolver, ip, timeout)
@@ -151,7 +151,7 @@ func (r *clientResolver) lookupOnce(ip string) (string, error) {
 }
 
 func (r *clientResolver) runLookup(ip string, call *clientLookup) (string, error) {
-	host, err := r.lookupFn(ip, r.timeout)
+	host, err := r.lookupFn(ip, r.lookupTimeout)
 	if err != nil {
 		host = ""
 	} else {
