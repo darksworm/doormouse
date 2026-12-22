@@ -49,9 +49,8 @@ func buildSuite(t *testing.T) suite {
 	platform := "linux/" + runtime.GOARCH
 	osName, arch := "linux", runtime.GOARCH
 	var buildLog bytes.Buffer
-	// Create without starting to build the release image once. Keeping this
-	// container until all subtests finish also gives Testcontainers ownership
-	// of image cleanup, including when a test fails.
+	// why: creating without starting builds the release image once, and keeping the
+	// container until all subtests finish lets Testcontainers clean up the image.
 	image, err := tc.GenericContainer(ctx, tc.GenericContainerRequest{
 		ContainerRequest: tc.ContainerRequest{FromDockerfile: tc.FromDockerfile{
 			Context: "..", BuildArgs: map[string]*string{
@@ -91,10 +90,8 @@ func compileGo(t *testing.T, dir, pkg, output string) {
 }
 
 type machine struct {
-	dir     string
-	backend tc.Container
-	// networks maps each name the backend answers to onto the network that
-	// carries it. A backend with several names has an interface on each network.
+	dir      string
+	backend  tc.Container
 	networks map[string]string
 }
 
@@ -103,8 +100,6 @@ func (s suite) machine(t *testing.T, config string, configUID, keyUID int) machi
 	return s.machineOn(t, config, configUID, keyUID, "backend")
 }
 
-// machineOn starts a backend with one network per alias, so each alias resolves
-// to a different interface of the same machine.
 func (s suite) machineOn(t *testing.T, config string, configUID, keyUID int, aliases ...string) machine {
 	t.Helper()
 	ctx := context.Background()
@@ -133,16 +128,14 @@ func (s suite) machineOn(t *testing.T, config string, configUID, keyUID int, ali
 		tc.WithExposedPorts("18080/tcp"),
 		tc.WithWaitStrategy(wait.ForHTTP("/state").WithPort("18080/tcp")),
 	)...)
-	// Restore ownership before Testcontainers removes the backend and before
-	// TempDir cleanup runs. The host runner can have any UID, including 1001
-	// on GitHub Actions. No sudo or host-wide permission changes are needed.
+	// why: the host runner can have any UID (1001 on GitHub Actions), so ownership
+	// is restored before Testcontainers and TempDir cleanup remove the files.
 	t.Cleanup(func() {
 		execIn(t, backend, "chown", "-R", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "/fixtures")
 	})
 	return machine{dir: dir, networks: networks, backend: backend}
 }
 
-// backendIP is the backend's address on the network that carries alias.
 func (m machine) backendIP(t *testing.T, alias string) string {
 	t.Helper()
 	inspect, err := m.backend.Inspect(context.Background())
@@ -162,8 +155,8 @@ func (m machine) proxyOptions(readOnly bool, uid int) []tc.ContainerCustomizer {
 			}
 		}),
 		tc.WithHostConfigModifier(func(h *container.HostConfig) {
-			// Enforce the kernel boundary explicitly; Docker often defaults to
-			// zero, which would let an image with no capability pass these tests.
+			// why: Docker often sets this sysctl to 0, which lets an image without the
+			// capability bind low ports and pass.
 			h.Sysctls = map[string]string{"net.ipv4.ip_unprivileged_port_start": "1024"}
 			h.Mounts = []mount.Mount{{Type: mount.TypeBind, Source: m.dir, Target: "/app"}}
 			if readOnly {
@@ -206,9 +199,7 @@ func startContainer(t *testing.T, image string, options ...tc.ContainerCustomize
 type machineState struct {
 	Awake            bool
 	Wakes, Shutdowns int
-	// Packets counts magic packets as "mac@ip", ip being the backend address
-	// they arrived on.
-	Packets map[string]int
+	Packets          map[string]int
 }
 
 func (m machine) state(t *testing.T) machineState {
@@ -298,9 +289,6 @@ listen_port = 993
 destination = "backend:19090"
 `
 
-// twoInterfaceConfig describes a backend with an interface on each of two
-// networks. The first is listed with a MAC that cannot wake it, as when a wired
-// link is down, so the wake has to come through the second.
 const twoInterfaceConfig = configHeader + `[[machines]]
 name = "backend"
 broadcast_ip = "backend"
