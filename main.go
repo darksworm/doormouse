@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"golang.org/x/crypto/ssh"
 )
 
 type HealthChecker interface {
@@ -255,11 +254,12 @@ func NewUDPWOLSender(logger Logger) *UDPWOLSender {
 }
 
 type DefaultSSHExecutor struct {
-	logger Logger
+	logger     Logger
+	loginLimit time.Duration
 }
 
 func NewDefaultSSHExecutor(logger Logger) *DefaultSSHExecutor {
-	return &DefaultSSHExecutor{logger: logger}
+	return &DefaultSSHExecutor{logger: logger, loginLimit: sshLoginLimit}
 }
 
 func (s *DefaultSSHExecutor) ExecuteCommand(host, user, keyPath, command string) error {
@@ -268,16 +268,11 @@ func (s *DefaultSSHExecutor) ExecuteCommand(host, user, keyPath, command string)
 		return err
 	}
 
-	client, err := ssh.Dial("tcp", host, config)
+	client, session, err := openSSHSession(host, config, s.loginLimit)
 	if err != nil {
-		return fmt.Errorf("unable to connect to SSH server: %w", err)
+		return err
 	}
 	defer client.Close()
-
-	session, err := client.NewSession()
-	if err != nil {
-		return fmt.Errorf("unable to create SSH session: %w", err)
-	}
 	defer session.Close()
 
 	s.logger.Info("Executing SSH command on %s@%s: %s", user, host, command)
