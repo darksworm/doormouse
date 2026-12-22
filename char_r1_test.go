@@ -221,3 +221,59 @@ func TestChar_R1_RequestCancelledWhileWaitingReturnsWithoutForwarding(t *testing
 		"ERROR Route server.local did not become ready: context canceled")
 	rig.mustHaveStoppedItsTicker(t)
 }
+
+type r1ClosingHealth struct {
+	*mockHealthChecker
+	logger *r1Logger
+}
+
+func (h *r1ClosingHealth) CloseIdleConnections() { h.logger.Info("CLOSE IDLE") }
+
+func TestChar_R1_RequestCancelledDuringTheWakeIsNotForwarded(t *testing.T) {
+	rig := r1LiveMachineWithUnreadyRoute(t)
+	rig.svc.healthChecker = &r1ClosingHealth{rig.health, rig.logger}
+	rig.machine.IsHealthy = false
+	rig.route.IsReady = true
+	rig.route.LastCheck = rig.clock.Now()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	rig.startRequest(ctx, testHostname)
+	rig.waitUntilDone(t)
+
+	rig.mustAnswer(t, http.StatusServiceUnavailable, r1UnavailableBody)
+	rig.mustHaveServed(t, 0)
+	logged := strings.Join(rig.logger.all(), "\n")
+	for _, want := range []string{"INFO CLOSE IDLE", "ERROR Failed to wake machine server: context canceled"} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("log misses %q:\n%s", want, logged)
+		}
+	}
+	if strings.Contains(logged, "is now healthy") {
+		t.Errorf("a failed wake was logged as a success:\n%s", logged)
+	}
+}
+
+func TestChar_R1_WokenMachineIsLoggedAndServed(t *testing.T) {
+	rig := r1LiveMachineWithUnreadyRoute(t)
+	rig.svc.config.Timeout = 24 * time.Hour
+	rig.machine.IsHealthy = false
+	rig.health.setResult(true)
+
+	rig.startRequest(context.Background(), testHostname)
+	waitFor(t, r1Patience, "the woken machine to serve the request", func() bool {
+		rig.clock.Advance(rig.svc.config.PollInterval)
+		select {
+		case <-rig.done:
+			return true
+		default:
+			return false
+		}
+	})
+
+	rig.mustAnswer(t, http.StatusOK, "served")
+	rig.mustHaveServed(t, 1)
+	if logged := strings.Join(rig.logger.all(), "\n"); !strings.Contains(logged, "INFO Machine server is now healthy, proxying request") {
+		t.Errorf("log misses the woken line:\n%s", logged)
+	}
+}
