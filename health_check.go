@@ -128,6 +128,19 @@ func (h *EndpointHealthChecker) backgroundCheck(ctx context.Context, name string
 }
 
 func (h *EndpointHealthChecker) performCheck(ctx context.Context, name string, machine *Machine, routes []*Route) {
+	h.logCheckDuringWake(name, machine)
+
+	result := h.checkMachine(ctx, machine)
+	h.logHealthChange(name, machine, result)
+
+	if !result.healthy {
+		h.CloseIdleConnections()
+	}
+
+	h.checkRoutes(ctx, machine, routes, result.healthy)
+}
+
+func (h *EndpointHealthChecker) logCheckDuringWake(name string, machine *Machine) {
 	machine.mu.RLock()
 	isWaking := machine.IsWaking
 	machine.mu.RUnlock()
@@ -135,7 +148,15 @@ func (h *EndpointHealthChecker) performCheck(ctx context.Context, name string, m
 		h.logger.Info("Background health check for %s (%s) running while wake is in progress",
 			name, machine.Config.HealthCheck)
 	}
+}
 
+type machineCheckResult struct {
+	started        time.Time
+	healthy        bool
+	previousHealth bool
+}
+
+func (h *EndpointHealthChecker) checkMachine(ctx context.Context, machine *Machine) machineCheckResult {
 	checkStarted := h.clock.Now()
 	checkCtx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
 	defer cancel()
@@ -148,57 +169,59 @@ func (h *EndpointHealthChecker) performCheck(ctx context.Context, name string, m
 	machine.LastCheck = h.clock.Now()
 	machine.mu.Unlock()
 
-	if healthy != previousHealth {
+	return machineCheckResult{started: checkStarted, healthy: healthy, previousHealth: previousHealth}
+}
+
+func (h *EndpointHealthChecker) logHealthChange(name string, machine *Machine, result machineCheckResult) {
+	if result.healthy != result.previousHealth {
 		status := "DOWN"
-		if healthy {
+		if result.healthy {
 			status = "UP"
 		}
 		h.logger.Info("Health check for %s (%s): %s", name, machine.Config.HealthCheck, status)
 	}
 
-	if !healthy && previousHealth {
+	if !result.healthy && result.previousHealth {
 		h.logger.Info(
 			"Background health check for %s (%s): downgrading healthy to unhealthy (check took %v)",
-			name, machine.Config.HealthCheck, h.clock.Now().Sub(checkStarted).Round(time.Millisecond),
+			name, machine.Config.HealthCheck, h.clock.Now().Sub(result.started).Round(time.Millisecond),
 		)
 	}
-
-	if !healthy {
-		h.CloseIdleConnections()
-	}
-
-	h.checkRoutes(ctx, machine, routes, healthy)
 }
 
-// checkRoutes polls each route's readiness, but only while its machine is live. A
-// machine that is meant to be asleep most of the time would otherwise generate a
-// failed connection per route per interval, forever.
 func (h *EndpointHealthChecker) checkRoutes(ctx context.Context, machine *Machine, routes []*Route, machineLive bool) {
 	for _, route := range routes {
 		if !machineLive {
-			route.mu.Lock()
-			route.IsReady = false
-			route.mu.Unlock()
+			markNotReadyWithoutPolling(route)
 			continue
 		}
+		h.checkRoute(ctx, machine, route)
+	}
+}
 
-		checkCtx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
-		ready := h.Check(checkCtx, route.HealthCheck, route.healthCheckHost(), "background")
-		cancel()
+func markNotReadyWithoutPolling(route *Route) {
+	route.mu.Lock()
+	route.IsReady = false
+	route.mu.Unlock()
+}
 
-		route.mu.Lock()
-		previous := route.IsReady
-		route.IsReady = ready
-		route.LastCheck = h.clock.Now()
-		route.mu.Unlock()
+func (h *EndpointHealthChecker) checkRoute(ctx context.Context, machine *Machine, route *Route) {
+	checkCtx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
+	ready := h.Check(checkCtx, route.HealthCheck, route.healthCheckHost(), "background")
+	cancel()
 
-		if ready != previous {
-			status := "NOT READY"
-			if ready {
-				status = "READY"
-			}
-			h.logger.Info("Route %s on machine %s: %s", route.Name, machine.Name, status)
+	route.mu.Lock()
+	previous := route.IsReady
+	route.IsReady = ready
+	route.LastCheck = h.clock.Now()
+	route.mu.Unlock()
+
+	if ready != previous {
+		status := "NOT READY"
+		if ready {
+			status = "READY"
 		}
+		h.logger.Info("Route %s on machine %s: %s", route.Name, machine.Name, status)
 	}
 }
 
