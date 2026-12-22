@@ -51,7 +51,8 @@ func (s suite) silentSSHHostDoesNotBlockOtherMachines(t *testing.T) {
 	t.Parallel()
 	stuckMachine := strings.NewReplacer(`"backend"`, `"stuck"`, "backend:2222", "backend:2223").Replace(machineFields)
 	stuckMachine = strings.Replace(stuckMachine, `broadcast_ip = "stuck"`, `broadcast_ip = "backend"`, 1)
-	m := s.machine(t, flowConfig+"[[machines]]\n"+stuckMachine+healthCheckAndThreshold, 1000, 1000)
+	stuckMachineStaysHealthy := strings.Replace(healthCheckAndThreshold, "http://backend:18080/health", "tcp://backend:18080", 1)
+	m := s.machine(t, flowConfig+"[[machines]]\n"+stuckMachine+stuckMachineStaysHealthy, 1000, 1000)
 	proxy := s.proxy(t, m)
 
 	assertHTTP(t, proxy)
