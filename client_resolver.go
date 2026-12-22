@@ -127,9 +127,6 @@ func (r *clientResolver) resolve(ip string) (string, bool) {
 	return host, host != ""
 }
 
-// lookupOnce performs the lookup for ip, sharing one in-flight lookup between
-// all concurrent callers for that IP. The caller that started the lookup caches
-// its result, so the others find it cached instead of repeating it.
 func (r *clientResolver) lookupOnce(ip string) (string, error) {
 	r.mu.Lock()
 	if entry, ok := r.cache[ip]; ok && !r.entryExpired(entry, time.Now()) {
@@ -150,27 +147,30 @@ func (r *clientResolver) lookupOnce(ip string) (string, error) {
 	r.inFlight[ip] = call
 	r.mu.Unlock()
 
+	return r.runLookup(ip, call)
+}
+
+func (r *clientResolver) runLookup(ip string, call *clientLookup) (string, error) {
 	host, err := r.lookupFn(ip, r.timeout)
 	if err != nil {
-		host = "" // a failed lookup is cached as "no hostname"
+		host = ""
 	} else {
-		host = strings.TrimSuffix(host, ".") // drop FQDN trailing dot
+		host = strings.TrimSuffix(host, ".")
 	}
 	call.host, call.err = host, err
 
-	// Publish the result before releasing anything: the cache entry exists
-	// before the in-flight marker disappears and before the waiters wake. In
-	// the other order a request arriving between the two steps found neither a
-	// cached result nor an in-flight lookup to join, and started a second DNS
-	// lookup for the same IP.
-	r.store(ip, host)
+	r.cacheThenRelease(ip, call)
+	return host, err
+}
+
+func (r *clientResolver) cacheThenRelease(ip string, call *clientLookup) {
+	r.store(ip, call.host)
 
 	r.mu.Lock()
 	delete(r.inFlight, ip)
 	r.mu.Unlock()
 
 	call.wg.Done()
-	return host, err
 }
 
 // cached returns the remembered result for ip, and false when nothing is
