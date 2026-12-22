@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -298,43 +297,23 @@ func NewDefaultSSHExecutor(logger Logger) *DefaultSSHExecutor {
 }
 
 func (s *DefaultSSHExecutor) ExecuteCommand(host, user, keyPath, command string) error {
-	// Read private key
-	key, err := os.ReadFile(keyPath)
+	config, err := sshClientConfig(user, keyPath)
 	if err != nil {
-		return fmt.Errorf("unable to read private key: %w", err)
+		return err
 	}
 
-	// Create signer
-	signer, err := ssh.ParsePrivateKey(key)
-	if err != nil {
-		return fmt.Errorf("unable to parse private key: %w", err)
-	}
-
-	// Configure SSH client
-	config := &ssh.ClientConfig{
-		User: user,
-		Auth: []ssh.AuthMethod{
-			ssh.PublicKeys(signer),
-		},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         10 * time.Second,
-	}
-
-	// Connect to SSH server
 	client, err := ssh.Dial("tcp", host, config)
 	if err != nil {
 		return fmt.Errorf("unable to connect to SSH server: %w", err)
 	}
 	defer client.Close()
 
-	// Create session
 	session, err := client.NewSession()
 	if err != nil {
 		return fmt.Errorf("unable to create SSH session: %w", err)
 	}
 	defer session.Close()
 
-	// Execute command
 	s.logger.Info("Executing SSH command on %s@%s: %s", user, host, command)
 	output, err := session.CombinedOutput(command)
 	if err != nil {
