@@ -7,21 +7,26 @@ import (
 	"time"
 )
 
-const legacyConfigWithoutThreshold = `
+const machinesConfigWithoutThreshold = `
 timeout = "1m"
 poll_interval = "5s"
 health_check_interval = "30s"
 health_cache_duration = "10s"
 
-[[targets]]
+[[machines]]
 name = "server"
-hostname = "server.local"
-destination = "http://192.0.2.1"
-health_endpoint = "http://192.0.2.1/health"
+health_check = "http://192.0.2.1/health"
 mac_address = "aa:bb:cc:dd:ee:ff"
 broadcast_ip = "192.0.2.255"
 wol_port = 9
+
+[[routes]]
+machine = "server"
+hostname = "server.local"
+destination = "http://192.0.2.1"
 `
+
+var configFormats = map[string]string{"machines": machinesConfigWithoutThreshold, "targets": validConfig}
 
 func loadConfigWithThreshold(t *testing.T, config, threshold string) (*ProxyConfig, error) {
 	t.Helper()
@@ -31,7 +36,7 @@ func loadConfigWithThreshold(t *testing.T, config, threshold string) (*ProxyConf
 }
 
 func TestLoadConfig_NegativeInactivityThresholdIsRefused(t *testing.T) {
-	for format, config := range map[string]string{"machines": validConfig, "targets": legacyConfigWithoutThreshold} {
+	for format, config := range configFormats {
 		for _, threshold := range []string{"-5m", "-1ns"} {
 			t.Run(format+" "+threshold, func(t *testing.T) {
 				_, err := loadConfigWithThreshold(t, config, threshold)
@@ -47,22 +52,33 @@ func TestLoadConfig_NegativeInactivityThresholdIsRefused(t *testing.T) {
 }
 
 func TestLoadConfig_ZeroOrUnsetInactivityThresholdNeverShutsDown(t *testing.T) {
-	for _, threshold := range []string{"0s", "0", "-0s", ""} {
-		t.Run(fmt.Sprintf("%q", threshold), func(t *testing.T) {
-			config, err := loadConfigWithThreshold(t, validConfig, threshold)
-			if err != nil {
-				t.Fatal(err)
-			}
-			tp := newTestProxy(t, nil)
-			tp.machine.IsHealthy = true
-			tp.machine.Config.InactivityThreshold = config.Machines["server"].Config.InactivityThreshold
-			tp.clock.Advance(1000 * time.Hour)
-
-			tp.svc.checkInactiveMachines()
-
-			if !tp.machine.IsHealthy {
-				t.Error("the machine was shut down")
-			}
+	for format, config := range configFormats {
+		t.Run(format+" unset", func(t *testing.T) {
+			loaded, err := LoadConfig(writeTempConfig(t, config), RealClock{})
+			mustNeverShutDown(t, loaded, err)
 		})
+		for _, threshold := range []string{"0s", "0", "-0s", ""} {
+			t.Run(fmt.Sprintf("%s %q", format, threshold), func(t *testing.T) {
+				loaded, err := loadConfigWithThreshold(t, config, threshold)
+				mustNeverShutDown(t, loaded, err)
+			})
+		}
+	}
+}
+
+func mustNeverShutDown(t *testing.T, loaded *ProxyConfig, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := newTestProxy(t, nil)
+	tp.machine.IsHealthy = true
+	tp.machine.Config.InactivityThreshold = loaded.Machines["server"].Config.InactivityThreshold
+	tp.clock.Advance(1000 * time.Hour)
+
+	tp.svc.checkInactiveMachines()
+
+	if !tp.machine.IsHealthy {
+		t.Error("the machine was shut down")
 	}
 }
