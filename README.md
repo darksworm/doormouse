@@ -312,6 +312,10 @@ doormouse suspends a machine when both conditions hold:
 The second condition matters. An `ssh` session is idle by nature, and a large
 upload can outlast the threshold. Neither should be cut off mid-flight.
 
+A raw TCP client can disconnect while its destination keeps the connection open.
+On Linux, doormouse notices this within a few minutes and stops counting the
+connection. On other systems it counts until the destination closes it.
+
 Omit the field, or set `"0s"`, to never shut the machine down. doormouse refuses
 to start with a negative value.
 

@@ -98,7 +98,7 @@ func (p *ProxyService) forwardTCPConn(ctx context.Context, client net.Conn, rout
 	machine.holdConnection()
 	defer func() { machine.releaseConnection(p.clock.Now()) }()
 
-	spliceUntilBothDirectionsEnd(ctx, client, upstream)
+	spliceUntilBothDirectionsEndOrClientIsGone(ctx, client, upstream)
 }
 
 func (p *ProxyService) wakeForTCPRoute(ctx context.Context, route *Route) bool {
@@ -130,14 +130,20 @@ func (p *ProxyService) waitForTCPRouteReady(ctx context.Context, route *Route) b
 	return true
 }
 
-func spliceUntilBothDirectionsEnd(ctx context.Context, client, upstream net.Conn) {
+func spliceUntilBothDirectionsEndOrClientIsGone(ctx context.Context, client, upstream net.Conn) {
 	var copies sync.WaitGroup
 	copies.Add(2)
 	splice := func(dst, src net.Conn) {
 		defer copies.Done()
 		copyThenHalfClose(dst, src)
 	}
-	go splice(upstream, client)
+	clientGone := make(chan struct{})
+	go func() {
+		splice(upstream, client)
+		if waitUntilPeerIsGone(client) {
+			close(clientGone)
+		}
+	}()
 	go splice(client, upstream)
 
 	done := make(chan struct{})
@@ -148,6 +154,7 @@ func spliceUntilBothDirectionsEnd(ctx context.Context, client, upstream net.Conn
 
 	select {
 	case <-done:
+	case <-clientGone:
 	case <-ctx.Done():
 	}
 }
