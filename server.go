@@ -23,9 +23,6 @@ func (p *ProxyService) Start(ctx context.Context) error {
 	p.logger.Info("Initial health checks completed, starting HTTP server")
 	p.logConfiguredRoutes()
 
-	// A failure in any one server winds down the rest, so that the first real error
-	// is what Start reports rather than whichever goroutine happens to notice the
-	// shutdown first.
 	ctx, cancelServers := context.WithCancel(ctx)
 	defer cancelServers()
 
@@ -137,14 +134,6 @@ func (g *serverGroup) waitForEveryServer(cancelServers context.CancelFunc) error
 	return firstErr
 }
 
-// serveHTTP serves until the context is cancelled, then drains in-flight requests
-// before returning. A clean shutdown is not an error.
-//
-// server.Shutdown closes the listener first, which unblocks server.Serve() with
-// http.ErrServerClosed while Shutdown is still waiting on active handlers.
-// Returning on ErrServerClosed alone would let main exit before the grace window
-// finishes and cut every in-flight response, so wait for the shutdown goroutine
-// too.
 func (p *ProxyService) serveHTTP(ctx context.Context, server *http.Server, listener net.Listener) error {
 	shutdownDone := make(chan struct{})
 	go func() {
@@ -168,7 +157,6 @@ func (p *ProxyService) serveHTTP(ctx context.Context, server *http.Server, liste
 
 func (p *ProxyService) serveOn(server *http.Server, listener net.Listener) error {
 	if isSecureServer(p.config) {
-		// Use HTTPS when both certificate and key are provided
 		tlsConfig := &tls.Config{
 			Certificates: make([]tls.Certificate, 1),
 		}
@@ -181,7 +169,7 @@ func (p *ProxyService) serveOn(server *http.Server, listener net.Listener) error
 		server.TLSConfig = tlsConfig
 
 		p.logger.Info("HTTPS server listening on %s with SSL certificates", listener.Addr())
-		//The files in these methods are ignored since there is already a certificate in the config.
+		// why: net/http reads no certificate file here: both names are empty and TLSConfig already holds one.
 		return server.ServeTLS(listener, "", "")
 	} else {
 		p.logger.Info("HTTP server listening on %s", listener.Addr())

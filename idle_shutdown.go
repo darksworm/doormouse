@@ -86,7 +86,6 @@ func requireConfiguredStatusOr2xx(cfg *MachineConfig, resp *http.Response) error
 }
 
 func (p *ProxyService) startInactivityMonitor(ctx context.Context) {
-	// Check every 10 seconds for inactive machines
 	ticker := p.clock.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 

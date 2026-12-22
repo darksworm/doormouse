@@ -9,7 +9,6 @@ import (
 	"syscall"
 )
 
-// Simple logger implementation
 type StdLogger struct{}
 
 func (l *StdLogger) Info(msg string, args ...interface{}) {
@@ -38,8 +37,8 @@ func warnUnreadableSSHKeys(config *ProxyConfig, logger Logger) {
 }
 
 func checkRegularFileIsReadable(path string) error {
-	// Non-blocking open prevents a FIFO from hanging startup, even if the
-	// path is replaced concurrently. Check the opened file, not the path.
+	// why: the kernel blocks a plain open of a FIFO until a writer comes, and the path can be
+	// swapped after a check of the path, so open without blocking and check the opened file.
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err

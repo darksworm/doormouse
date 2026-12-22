@@ -51,10 +51,6 @@ func writeMigratedSidecarOrLogIt(path, migrated string, logger Logger) {
 		"release. A migrated copy was written to %s — review it and replace your config with it.", migratedPath)
 }
 
-// dropUnsetIntKeys removes "key = 0" lines from encoded TOML. The toml encoder
-// honours omitempty for strings but not for ints, and every int key in this config
-// means "unset" at zero — emitting them would litter a migrated config with keys
-// the operator never wrote.
 func dropUnsetIntKeys(encoded string) string {
 	lines := strings.Split(encoded, "\n")
 	kept := make([]string, 0, len(lines))

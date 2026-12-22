@@ -15,10 +15,7 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// Interfaces for dependency injection
 type HealthChecker interface {
-	// Check probes endpoint. A non-empty host replaces the Host header of an
-	// HTTP check; TCP checks ignore it.
 	Check(ctx context.Context, endpoint, host, source string) bool
 	StartBackgroundChecks(ctx context.Context, machines map[string]*Machine, routes []*Route, interval time.Duration)
 	WaitForInitialChecks(ctx context.Context) error
@@ -40,17 +37,10 @@ type Logger interface {
 
 const tcpScheme = "tcp://"
 
-// version is replaced by the release build. Keep a useful value for local
-// builds and tests that do not supply linker flags.
 var version = "dev"
 
-// shutdownGrace is how long in-flight requests get to finish on shutdown.
 const shutdownGrace = 15 * time.Second
 
-// healthCheckTimeout caps a single health check, HTTP or TCP alike. The TCP cap has
-// to live on the dialer rather than relying on the caller's context: waitForWake and
-// markReadyIfHealthy pass their caller's context through undeadlined, and a dropped
-// SYN would otherwise block for the kernel's whole retry schedule.
 const healthCheckTimeout = 5 * time.Second
 
 type Ticker interface {
@@ -113,14 +103,11 @@ type MachineEntry struct {
 	InactivityThreshold  string           `toml:"inactivity_threshold,omitempty"`
 }
 
-// InterfaceEntry is a [[machines.interfaces]] block as written in the config
-// file: one network interface that can wake the machine.
 type InterfaceEntry struct {
 	MacAddress  string `toml:"mac_address"`
 	BroadcastIP string `toml:"broadcast_ip,omitempty"`
 }
 
-// RouteEntry is a [[routes]] block as written in the config file.
 type RouteEntry struct {
 	Machine      string `toml:"machine"`
 	Hostname     string `toml:"hostname,omitempty"`
@@ -166,26 +153,18 @@ type MachineConfig struct {
 	InactivityThreshold  time.Duration
 }
 
-// WOLInterface is one network interface of a machine and the broadcast address
-// that reaches it.
 type WOLInterface struct {
 	MacAddress  string
 	BroadcastIP string
 }
 
-// Route is one way in to a machine.
 type Route struct {
-	Name        string
-	Machine     *Machine
-	Hostname    string
-	ListenPort  int
-	Destination string
-	// HealthCheck is this route's readiness check: can this route serve? It is
-	// distinct from the machine's liveness check, which answers whether the box is
-	// up at all. Defaults to dialing Destination.
-	HealthCheck string
-	// PreserveHost forwards the client's Host header instead of the
-	// destination's, so a reverse proxy behind doormouse can route on it.
+	Name         string
+	Machine      *Machine
+	Hostname     string
+	ListenPort   int
+	Destination  string
+	HealthCheck  string
 	PreserveHost bool
 
 	IsReady   bool
@@ -193,13 +172,8 @@ type Route struct {
 	mu        sync.RWMutex
 }
 
-// IsTCP reports whether this route is reached by its own listening socket rather
-// than by Host header. A route has a hostname or a listen port, never both.
 func (r *Route) IsTCP() bool { return r.ListenPort != 0 }
 
-// healthCheckHost is the Host header this route's readiness check sends. With
-// preserve_host the proxy behind doormouse routes on Host, so the check has to
-// ask for this route by name; otherwise the URL's own host is right.
 func (r *Route) healthCheckHost() string {
 	if r.PreserveHost {
 		return r.Hostname
@@ -207,7 +181,6 @@ func (r *Route) healthCheckHost() string {
 	return ""
 }
 
-// routing is the runtime routing model: machines and the routes that reach them.
 type routing struct {
 	machines     map[string]*Machine
 	routes       []*Route
@@ -264,11 +237,6 @@ func (m *Machine) holdConnection() {
 	m.mu.Unlock()
 }
 
-// releaseConnection decrements the in-flight counter and stamps LastActivity to
-// now. Stamping on release is what makes the inactivity countdown start at
-// disconnect: a long-running session — an ssh login left open for hours — would
-// otherwise carry a stale LastActivity from when it began, and the very next
-// inactivity tick after logout would exceed the threshold and shut the box down.
 func (m *Machine) releaseConnection(now time.Time) {
 	m.mu.Lock()
 	if m.openConns > 0 {
@@ -278,7 +246,6 @@ func (m *Machine) releaseConnection(now time.Time) {
 	m.mu.Unlock()
 }
 
-// Wake-on-LAN sender implementation
 type UDPWOLSender struct {
 	logger Logger
 }
@@ -287,7 +254,6 @@ func NewUDPWOLSender(logger Logger) *UDPWOLSender {
 	return &UDPWOLSender{logger: logger}
 }
 
-// SSH command executor implementation
 type DefaultSSHExecutor struct {
 	logger Logger
 }
@@ -382,8 +348,6 @@ type ProxyService struct {
 	clock          Clock
 }
 
-// NewProxyService wires the configuration to the health checker, WOL sender and
-// SSH executor and returns the running proxy service.
 func NewProxyService(
 	config *ProxyConfig,
 	healthChecker HealthChecker,
@@ -707,10 +671,6 @@ func LoadConfig(filename string, clock Clock) (*ProxyConfig, error) {
 	}, nil
 }
 
-// defaultHealthCheckForDestination derives a route's readiness check from where it
-// forwards to: dialing the destination is free, since the proxy is about to connect
-// there anyway. HTTP destinations are URLs and may leave the port implicit; TCP
-// destinations are already host:port.
 func defaultHealthCheckForDestination(destination string) (string, error) {
 	if !strings.Contains(destination, "://") {
 		if _, _, err := net.SplitHostPort(destination); err != nil {
@@ -740,19 +700,6 @@ func defaultHealthCheckForDestination(destination string) (string, error) {
 	return tcpScheme + net.JoinHostPort(host, port), nil
 }
 
-// buildMachinesAndRoutes turns the machine and route blocks of a config file into
-// the runtime model: one Machine per machine block, shared by every route that
-// names it.
-// validateDestination rejects a destination that cannot work for its route kind, at
-// load time rather than on the first connection. A TCP route dials the string
-// directly, so it must be host:port. An HTTP route builds a reverse proxy from it,
-// and url.Parse accepts far too much: "nas.local:2342" parses as scheme "nas.local"
-// with opaque body "2342" — dots are legal in scheme names — yielding a proxy that
-// 502s every request with nothing in the logs to explain it.
-// validateHealthCheck rejects a check the checker cannot actually perform. Check
-// dispatches on the scheme — tcp:// dials, anything else is handed to an HTTP client
-// — so a bare "nas.local:22" parses as a URL with scheme "nas.local" and fails every
-// time, leaving the machine permanently unhealthy exactly as an empty value would.
 func validateHealthCheck(label, value string) error {
 	if address, ok := strings.CutPrefix(value, tcpScheme); ok {
 		if _, _, err := net.SplitHostPort(address); err != nil {

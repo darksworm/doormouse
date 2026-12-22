@@ -52,9 +52,6 @@ func (p *ProxyService) wakeMachineOfRoute(ctx context.Context, route *Route, dow
 	return err
 }
 
-// serveWhenReady gates forwarding on the route's own readiness. A machine can be
-// awake seconds before the service behind a route accepts connections, and
-// forwarding into that gap turns a successful wake into a 502.
 func (p *ProxyService) serveWhenReady(w http.ResponseWriter, r *http.Request, route *Route) {
 	cached, reason := p.readyCacheStatus(route)
 	if cached {
@@ -136,7 +133,6 @@ func (p *ProxyService) markReadyIfHealthy(ctx context.Context, route *Route) boo
 }
 
 func (p *ProxyService) routeForRequest(r *http.Request) *Route {
-	// Remove port from host if present
 	host := r.Host
 	if colonIndex := strings.Index(host, ":"); colonIndex != -1 {
 		host = host[:colonIndex]

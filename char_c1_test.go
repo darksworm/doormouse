@@ -153,7 +153,7 @@ func TestChar_C1_StartedLookupReturnsAndCachesItsAnswer(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newClientResolver(true)
-			r.timeout = 123 * time.Millisecond
+			r.lookupTimeout = 123 * time.Millisecond
 			var asked []string
 			r.lookupFn = func(ip string, timeout time.Duration) (string, error) {
 				asked = append(asked, fmt.Sprintf("%s within %s", ip, timeout))
