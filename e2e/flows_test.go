@@ -173,7 +173,7 @@ broadcast_ip = "backend"
 wol_port = 9009
 shutdown_http_url = "http://backend:18080/shutdown"
 shutdown_http_method = "PUT"
-shutdown_http_ok_status = 202
+shutdown_http_ok_status = 409
 `+healthCheckAndThreshold+flowRoutes, 1000, 1000)
 	proxy := s.proxy(t, m)
 	assertHTTP(t, proxy)

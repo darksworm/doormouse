@@ -68,7 +68,7 @@ func suspendOnPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	suspend()
-	w.WriteHeader(http.StatusAccepted)
+	w.WriteHeader(http.StatusConflict)
 }
 
 func suspend() {
