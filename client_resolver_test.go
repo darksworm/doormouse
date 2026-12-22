@@ -163,7 +163,7 @@ func TestClientResolverEvictsOldestWhenCacheFull(t *testing.T) {
 func TestClientResolverPrunesExpiredBeforeEvicting(t *testing.T) {
 	r := newClientResolver(true)
 	r.maxEntries = 2
-	r.ttl = time.Hour
+	r.successTTL = time.Hour
 
 	r.store("192.0.2.1", "old.example")
 	r.store("192.0.2.2", "fresh.example")
@@ -207,7 +207,7 @@ func TestClientResolverUpdateAtCapacityDoesNotEvict(t *testing.T) {
 func TestClientResolverRefreshedEntryLeavesTheFrontOfOrder(t *testing.T) {
 	r := newClientResolver(true)
 	r.maxEntries = 3
-	r.ttl = time.Hour
+	r.successTTL = time.Hour
 
 	r.store("192.0.2.1", "first.example")
 	r.store("192.0.2.2", "second.example")

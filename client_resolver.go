@@ -50,12 +50,12 @@ func clientIP(remoteAddr string) string {
 // log line and in front of forwarding the request, which is why the feature is
 // opt-in via client_hostname_lookup.
 type clientResolver struct {
-	enabled  bool
-	ttl      time.Duration // how long a successful lookup is trusted
-	negTTL   time.Duration // how long a failed lookup is remembered
-	timeout  time.Duration // max wait for a single lookup
-	resolver *net.Resolver // resolver used for the PTR lookups
-	lookupFn func(ip string, timeout time.Duration) (string, error)
+	enabled    bool
+	successTTL time.Duration // how long a successful lookup is trusted
+	negTTL     time.Duration // how long a failed lookup is remembered
+	timeout    time.Duration // max wait for a single lookup
+	resolver   *net.Resolver // resolver used for the PTR lookups
+	lookupFn   func(ip string, timeout time.Duration) (string, error)
 
 	// maxEntries is a hard ceiling on how many distinct IPs the cache holds.
 	maxEntries int
@@ -94,7 +94,7 @@ const maxClientHostLookups = 64
 func newClientResolver(enabled bool) *clientResolver {
 	r := &clientResolver{
 		enabled:    enabled,
-		ttl:        30 * time.Minute,
+		successTTL: 30 * time.Minute,
 		negTTL:     2 * time.Minute,
 		timeout:    time.Second,
 		resolver:   net.DefaultResolver,
@@ -195,7 +195,7 @@ func (r *clientResolver) entryTTL(entry clientHostEntry) time.Duration {
 	if entry.hostname == "" {
 		return r.negTTL
 	}
-	return r.ttl
+	return r.successTTL
 }
 
 // entryExpired reports whether entry is older than the TTL that applies to it.
