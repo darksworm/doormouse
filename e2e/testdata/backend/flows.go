@@ -26,8 +26,9 @@ var (
 
 func wake() {
 	wakes.Add(1)
-	if !awake.Swap(true) {
+	if !awake.Load() {
 		wokenAt.Store(time.Now().UnixNano())
+		awake.Store(true)
 	}
 }
 

@@ -115,7 +115,8 @@ func openLongResponse(t *testing.T, proxy tc.Container, long longRequest) *http.
 	}
 	response, err := httpClient.Transport.RoundTrip(request)
 	must(t, err)
-	t.Cleanup(func() { response.Body.Close() })
+	closeAlsoWhenUpgraded := func() { response.Body.Close() }
+	context.AfterFunc(ctx, closeAlsoWhenUpgraded)
 	return response
 }
 
