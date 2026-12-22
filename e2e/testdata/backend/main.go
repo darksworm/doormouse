@@ -1,6 +1,3 @@
-// The backend simulates a sleeping machine using real HTTP, TCP, UDP and SSH
-// sockets. It wakes only on the expected magic packet and sleeps only after an
-// authenticated SSH exec request. It never executes commands on the test host.
 package main
 
 import (
@@ -25,21 +22,16 @@ import (
 var awake atomic.Bool
 var wakes, shutdowns atomic.Int32
 
-// wakeMAC is the one interface able to wake this machine. Packets for any other
-// MAC are recorded but leave it asleep, like a NIC whose link is down.
 var wakeMAC = net.HardwareAddr{0x02, 0, 0, 0, 0, 1}
 
-// packets counts well-formed magic packets as "mac@ip", where ip is the local
-// address they arrived on. A machine on two networks has one address on each, so
-// the key shows which network a packet for a given interface was sent to.
 var packets = struct {
 	sync.Mutex
 	seen map[string]int
 }{seen: map[string]int{}}
 
 func main() {
-	// These are actual host bind mounts. Ownership must be prepared inside the
-	// container because the test runner need not be root or have UID 1000.
+	// why: these are host bind mounts and the test runner need not be root or
+	// UID 1000, so ownership is prepared inside the container.
 	for _, entry := range []struct {
 		path, owner string
 		mode        os.FileMode
@@ -54,8 +46,6 @@ func main() {
 		must(os.Chmod(entry.path, entry.mode))
 	}
 
-	// One socket per address, not a wildcard, so each packet is tied to the
-	// network it arrived on.
 	addresses, err := net.InterfaceAddrs()
 	must(err)
 	for _, address := range addresses {
@@ -154,8 +144,6 @@ func listenForMagicPackets(udp net.PacketConn, localIP string) {
 	}
 }
 
-// magicPacketMAC returns the MAC a magic packet is addressed to: six 0xff bytes,
-// then the MAC sixteen times over, and nothing else.
 func magicPacketMAC(packet []byte) (net.HardwareAddr, bool) {
 	if len(packet) != 6+16*6 {
 		return nil, false

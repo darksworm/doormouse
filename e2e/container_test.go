@@ -37,8 +37,6 @@ func TestContainerImage(t *testing.T) {
 					t.Fatalf("backend should initially be asleep: %+v", state)
 				}
 
-				// Start with HTTP for one UID and raw TCP for the other. Both wake
-				// paths are covered without adding another container scenario.
 				if uid == 1000 {
 					assertHTTP(t, proxy)
 					assertTCP(t, proxy)
@@ -50,9 +48,6 @@ func TestContainerImage(t *testing.T) {
 					t.Fatalf("traffic did not wake the backend: %+v", state)
 				}
 
-				// Poll the backend directly so observing shutdown does not reset
-				// the proxy's inactivity timer. Authentication accepts only the
-				// public key paired with this test's mounted 0600 private key.
 				eventually(t, 25*time.Second, func() bool {
 					state := env.state(t)
 					return !state.Awake && state.Shutdowns > 0
@@ -79,12 +74,8 @@ func TestContainerImage(t *testing.T) {
 			t.Fatalf("backend should initially be asleep and unsignalled: %+v", state)
 		}
 
-		// Only the second interface can wake the backend, so a response at all
-		// means the proxy did not stop at the first one.
 		assertHTTP(t, proxy)
 
-		// Each interface must be signalled on its own network: the first on the
-		// machine's broadcast_ip, the second on the one it sets itself.
 		dead := deadInterfaceMAC + "@" + env.backendIP(t, "backend")
 		waking := wakingInterfaceMAC + "@" + env.backendIP(t, "backend-wifi")
 		state := env.state(t)
@@ -123,7 +114,6 @@ func TestContainerImage(t *testing.T) {
 					if !found {
 						t.Fatalf("missing migration fallback: %s", logs)
 					}
-					// The next timestamped log line ends the TOML block.
 					lines := strings.Split(migrated, "\n")
 					for i, line := range lines {
 						if len(line) >= 5 && line[4] == '/' {
@@ -156,8 +146,8 @@ func TestContainerImage(t *testing.T) {
 			h.CapDrop = []string{"ALL"}
 		}))
 		tc.CleanupContainer(t, proxy)
-		// Runtimes may report exec failure from Start, or start the container
-		// and report it through stderr and a nonzero process exit instead.
+		// why: a container runtime may report an exec failure from Start, or start the
+		// container and report it through stderr and a nonzero exit.
 		var failure string
 		if err != nil {
 			failure = err.Error()
