@@ -62,9 +62,9 @@ type clientResolver struct {
 
 	mu    sync.RWMutex
 	cache map[string]clientHostEntry
-	// order holds the cache keys oldest insertion first, so freeing a slot is
+	// keysOldestFirst holds the cache keys oldest insertion first, so freeing a slot is
 	// a walk from the front rather than a scan of the whole map.
-	order []string
+	keysOldestFirst []string
 	// inFlight has at most one lookup per IP; concurrent callers share it.
 	inFlight map[string]*clientLookup
 }
@@ -219,27 +219,27 @@ func (r *clientResolver) store(ip, host string) {
 
 	r.makeRoomLocked(now)
 	r.cache[ip] = clientHostEntry{hostname: host, resolvedAt: now}
-	r.order = append(r.order, ip)
+	r.keysOldestFirst = append(r.keysOldestFirst, ip)
 }
 
 // touchOrderLocked moves an already-cached key to the back of the insertion
 // order, making it the most recently resolved entry. Caller holds r.mu.
 func (r *clientResolver) touchOrderLocked(ip string) {
-	for i, k := range r.order {
+	for i, k := range r.keysOldestFirst {
 		if k == ip {
-			r.order = append(r.order[:i], r.order[i+1:]...)
+			r.keysOldestFirst = append(r.keysOldestFirst[:i], r.keysOldestFirst[i+1:]...)
 			break
 		}
 	}
-	r.order = append(r.order, ip)
+	r.keysOldestFirst = append(r.keysOldestFirst, ip)
 }
 
 func (r *clientResolver) makeRoomLocked(now time.Time) {
 	if len(r.cache) < r.maxEntries {
 		return
 	}
-	retained := r.order[:0]
-	for _, key := range r.order {
+	retained := r.keysOldestFirst[:0]
+	for _, key := range r.keysOldestFirst {
 		entry, ok := r.cache[key]
 		if !ok || r.entryExpired(entry, now) {
 			delete(r.cache, key)
@@ -247,11 +247,11 @@ func (r *clientResolver) makeRoomLocked(now time.Time) {
 		}
 		retained = append(retained, key)
 	}
-	clear(r.order[len(retained):])
-	r.order = retained
-	for len(r.cache) >= r.maxEntries && len(r.order) > 0 {
-		oldest := r.order[0]
-		r.order = r.order[1:]
+	clear(r.keysOldestFirst[len(retained):])
+	r.keysOldestFirst = retained
+	for len(r.cache) >= r.maxEntries && len(r.keysOldestFirst) > 0 {
+		oldest := r.keysOldestFirst[0]
+		r.keysOldestFirst = r.keysOldestFirst[1:]
 		delete(r.cache, oldest)
 	}
 }
