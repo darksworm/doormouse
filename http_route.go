@@ -8,11 +8,6 @@ import (
 	"time"
 )
 
-// handleRequest serves one request on one route: it resolves the route, logs
-// where the request came from, and either proxies straight through or wakes the
-// machine first. Note that logging the client hostname can itself block on a
-// reverse-DNS lookup when client_hostname_lookup is enabled and the IP is not
-// cached yet.
 func (p *ProxyService) handleRequest(w http.ResponseWriter, r *http.Request) {
 	route := p.routeForRequest(r)
 
@@ -28,7 +23,6 @@ func (p *ProxyService) handleRequest(w http.ResponseWriter, r *http.Request) {
 	p.logger.Info("Incoming request for hostname: %s -> machine: %s, path: %s, client: %s",
 		r.Host, machineName, r.URL.Path, p.clientAddr(r))
 
-	// Check if we have fresh health data
 	cached, reason := p.healthCacheStatus(machineState)
 	if cached {
 		p.logger.Info("Machine %s is healthy, proxying immediately", machineName)
@@ -36,17 +30,26 @@ func (p *ProxyService) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Need to wake up the server
-	p.logger.Info("Machine %s appears down (%s), waking for %s", machineName, reason, route.Name)
-	p.healthChecker.CloseIdleConnections()
-	if err := p.wakeAndWait(r.Context(), machineState); err != nil {
-		p.logger.Error("Failed to wake machine %s: %v", machineName, err)
+	if err := p.wakeMachineOfRoute(r.Context(), route, reason); err != nil {
 		http.Error(w, "Service temporarily unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
 	p.logger.Info("Machine %s is now healthy, proxying request", machineName)
 	p.serveWhenReady(w, r, route)
+}
+
+func (p *ProxyService) wakeMachineOfRoute(ctx context.Context, route *Route, downReason string) error {
+	machineState := route.Machine
+	machineName := machineState.Name
+
+	p.logger.Info("Machine %s appears down (%s), waking for %s", machineName, downReason, route.Name)
+	p.healthChecker.CloseIdleConnections()
+	err := p.wakeAndWait(ctx, machineState)
+	if err != nil {
+		p.logger.Error("Failed to wake machine %s: %v", machineName, err)
+	}
+	return err
 }
 
 // serveWhenReady gates forwarding on the route's own readiness. A machine can be
@@ -90,9 +93,6 @@ func (p *ProxyService) readyCacheStatus(route *Route) (cached bool, reason strin
 }
 
 func (p *ProxyService) waitForReady(ctx context.Context, route *Route) error {
-	// Check before waiting on a tick. A cached readiness result expires well before
-	// the next background sweep refreshes it, so most requests that land here are for
-	// routes that are in fact ready and should not pay a poll interval of latency.
 	if p.markReadyIfHealthy(ctx, route) {
 		return nil
 	}
@@ -102,17 +102,24 @@ func (p *ProxyService) waitForReady(ctx context.Context, route *Route) error {
 	defer ticker.Stop()
 
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timeout:
-			return fmt.Errorf("timeout waiting for route %s to become ready after %v",
-				route.Name, p.config.Timeout)
-		case <-ticker.C():
-			if p.markReadyIfHealthy(ctx, route) {
-				return nil
-			}
+		if err := p.waitForReadinessTick(ctx, route, timeout, ticker); err != nil {
+			return err
 		}
+		if p.markReadyIfHealthy(ctx, route) {
+			return nil
+		}
+	}
+}
+
+func (p *ProxyService) waitForReadinessTick(ctx context.Context, route *Route, timeout <-chan time.Time, ticker Ticker) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timeout:
+		return fmt.Errorf("timeout waiting for route %s to become ready after %v",
+			route.Name, p.config.Timeout)
+	case <-ticker.C():
+		return nil
 	}
 }
 
