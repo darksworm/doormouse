@@ -448,3 +448,33 @@ func TestChar_I1_CheckInactiveMachines_OneMachineNeverStopsTheOthers(t *testing.
 		i1WantHealthy(t, machines[name], kind.wantHealthy)
 	}
 }
+
+func TestChar_I1_CheckInactiveMachines_NegativeThreshold(t *testing.T) {
+	tests := map[string]struct {
+		prepare     func(*Machine)
+		wantEvents  []string
+		wantHealthy bool
+	}{
+		"idle": {
+			prepare: func(*Machine) {},
+			wantEvents: []string{
+				"info: Machine server has been inactive for 0s (threshold: -1m0s), shutting down",
+				i1ShuttingDown, i1SSHCall, i1CloseIdle, i1ShutDown,
+			},
+		},
+		"one open connection": {prepare: func(m *Machine) { m.openConns = 1 }, wantHealthy: true},
+		"unhealthy":           {prepare: func(m *Machine) { m.IsHealthy = false }},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			tp, trace := i1NewProxy(t)
+			tp.machine.Config.InactivityThreshold = -time.Minute
+			tt.prepare(tp.machine)
+
+			tp.svc.checkInactiveMachines()
+
+			i1WantEvents(t, trace, tt.wantEvents...)
+			i1WantHealthy(t, tp.machine, tt.wantHealthy)
+		})
+	}
+}
