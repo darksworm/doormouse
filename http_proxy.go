@@ -14,8 +14,6 @@ func (p *ProxyService) proxyRequest(w http.ResponseWriter, r *http.Request, rout
 	machineState.LastActivity = p.clock.Now()
 	machineState.mu.Unlock()
 
-	// A slow upload or download can outlast the inactivity threshold; hold the
-	// machine for as long as the request is in flight.
 	machineState.holdConnection()
 	defer func() { machineState.releaseConnection(p.clock.Now()) }()
 
@@ -26,50 +24,21 @@ func (p *ProxyService) proxyRequest(w http.ResponseWriter, r *http.Request, rout
 		return
 	}
 
+	p.newRouteProxy(route, targetURL).ServeHTTP(w, r)
+}
+
+func (p *ProxyService) newRouteProxy(route *Route, targetURL *url.URL) *httputil.ReverseProxy {
 	proxy := httputil.NewSingleHostReverseProxy(targetURL)
+	proxy.Transport = p.newBackendTransport()
 
-	// Create a custom transport with optimized settings for large uploads
-	proxy.Transport = &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   60 * time.Second, // Increased timeout for slow connections
-			KeepAlive: 60 * time.Second, // Increased keep-alive
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       120 * time.Second, // Increased idle timeout
-		TLSHandshakeTimeout:   20 * time.Second,  // Increased TLS handshake timeout
-		ExpectContinueTimeout: 5 * time.Second,   // Increased expect-continue timeout
-		MaxIdleConnsPerHost:   10,
-		// Disable compression to avoid issues with already compressed data
-		DisableCompression:    true,
-		ResponseHeaderTimeout: p.config.ResponseHeaderTimeout,
-		// No timeout for reading the entire response
-		ReadBufferSize:  1024 * 1024, // 1MB buffer for reading
-		WriteBufferSize: 1024 * 1024, // 1MB buffer for writing
-	}
-
-	// Customize the proxy to handle errors and logging
 	originalDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		originalDirector(req)
-		// Set the Host header to the target's hostname from the URL, unless the
-		// route wants the client's Host passed through to a proxy behind us
 		if !route.PreserveHost {
 			req.Host = targetURL.Host
 		}
 
-		// Log request details including content length for debugging
-		contentLength := req.ContentLength
-		contentType := req.Header.Get("Content-Type")
-		p.logger.Info("Proxying %s %s to %s (Host: %s, Content-Length: %d, Content-Type: %s)",
-			req.Method, req.URL.Path, targetURL, req.Host, contentLength, contentType)
-
-		// For large uploads, add special handling
-		if contentLength > 1024*1024 { // If larger than 1MB
-			p.logger.Info("Large upload detected (%d bytes) for %s %s",
-				contentLength, req.Method, req.URL.Path)
-		}
+		p.logForwardedRequest(req, targetURL)
 	}
 
 	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
@@ -77,12 +46,44 @@ func (p *ProxyService) proxyRequest(w http.ResponseWriter, r *http.Request, rout
 		http.Error(rw, "Bad Gateway", http.StatusBadGateway)
 	}
 
-	// Disable buffering of response body for streaming uploads/downloads
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		p.logger.Info("Response from %s: status=%d, content-length=%d",
 			route.Name, resp.StatusCode, resp.ContentLength)
 		return nil
 	}
 
-	proxy.ServeHTTP(w, r)
+	return proxy
+}
+
+func (p *ProxyService) newBackendTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   60 * time.Second,
+			KeepAlive: 60 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       120 * time.Second,
+		TLSHandshakeTimeout:   20 * time.Second,
+		ExpectContinueTimeout: 5 * time.Second,
+		MaxIdleConnsPerHost:   10,
+		// Disable compression to avoid issues with already compressed data
+		DisableCompression:    true,
+		ResponseHeaderTimeout: p.config.ResponseHeaderTimeout,
+		ReadBufferSize:        1024 * 1024,
+		WriteBufferSize:       1024 * 1024,
+	}
+}
+
+func (p *ProxyService) logForwardedRequest(req *http.Request, targetURL *url.URL) {
+	contentLength := req.ContentLength
+	contentType := req.Header.Get("Content-Type")
+	p.logger.Info("Proxying %s %s to %s (Host: %s, Content-Length: %d, Content-Type: %s)",
+		req.Method, req.URL.Path, targetURL, req.Host, contentLength, contentType)
+
+	if contentLength > 1024*1024 {
+		p.logger.Info("Large upload detected (%d bytes) for %s %s",
+			contentLength, req.Method, req.URL.Path)
+	}
 }

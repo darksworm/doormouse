@@ -24,37 +24,34 @@ func logStartup(logger Logger, version string) {
 	logger.Info("Starting doormouse version `%s`", version)
 }
 
-// warnUnreadableSSHKeys reports SSH keys the process cannot open. The key is
-// otherwise read only when a machine has gone idle, so a permissions mistake
-// stays invisible until the first shutdown silently fails, up to an
-// inactivity_threshold later. Only a warning: a machine may never go idle, and
-// refusing to start would take the proxy down over a path it may never use.
 func warnUnreadableSSHKeys(config *ProxyConfig, logger Logger) {
 	for name, machine := range config.Machines {
 		path := machine.Config.SSHKeyPath
 		if path == "" || machine.Config.ShutdownHTTPUrl != "" {
 			continue
 		}
-		// Non-blocking open prevents a FIFO from hanging startup, even if the
-		// path is replaced concurrently. Check the opened file, not the path.
-		file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-		if err == nil {
-			var info os.FileInfo
-			info, err = file.Stat()
-			file.Close()
-			if err == nil && !info.Mode().IsRegular() {
-				err = fmt.Errorf("not a regular file")
-			}
-		}
-		if err != nil {
+		if err := checkRegularFileIsReadable(path); err != nil {
 			logger.Error("Machine %s: cannot read ssh_key_path %s (%v). Shutting this machine "+
 				"down over SSH will fail until the file is readable by the user doormouse runs as.", name, path, err)
-			continue
 		}
 	}
 }
 
-// Main function
+func checkRegularFileIsReadable(path string) error {
+	// Non-blocking open prevents a FIFO from hanging startup, even if the
+	// path is replaced concurrently. Check the opened file, not the path.
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	info, err := file.Stat()
+	file.Close()
+	if err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("not a regular file")
+	}
+	return err
+}
+
 func main() {
 	logger := &StdLogger{}
 	logStartup(logger, version)
@@ -63,29 +60,16 @@ func main() {
 		log.Fatal("Usage: doormouse <config.toml>")
 	}
 
-	configFile := os.Args[1]
-
-	// Load configuration
 	clock := RealClock{}
-
-	MigrateConfigFile(configFile, logger)
-
-	config, err := LoadConfig(configFile, clock)
+	config, err := migrateThenLoadConfig(os.Args[1], logger, clock)
 	if err != nil {
 		log.Fatalf("Failed to load config: %v", err)
 	}
 
 	warnUnreadableSSHKeys(config, logger)
 
-	// Initialize dependencies
-	healthChecker := NewEndpointHealthChecker(logger, clock)
-	wolSender := NewUDPWOLSender(logger)
-	sshExecutor := NewDefaultSSHExecutor(logger)
+	proxy := wireProxyService(config, logger, clock)
 
-	// Create proxy service
-	proxy := NewProxyService(config, healthChecker, wolSender, sshExecutor, logger, clock)
-
-	// Start the service, shutting down cleanly on SIGINT/SIGTERM
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -94,4 +78,17 @@ func main() {
 	}
 
 	logger.Info("Shut down cleanly")
+}
+
+func migrateThenLoadConfig(configFile string, logger Logger, clock Clock) (*ProxyConfig, error) {
+	MigrateConfigFile(configFile, logger)
+	return LoadConfig(configFile, clock)
+}
+
+func wireProxyService(config *ProxyConfig, logger Logger, clock Clock) *ProxyService {
+	healthChecker := NewEndpointHealthChecker(logger, clock)
+	wolSender := NewUDPWOLSender(logger)
+	sshExecutor := NewDefaultSSHExecutor(logger)
+
+	return NewProxyService(config, healthChecker, wolSender, sshExecutor, logger, clock)
 }

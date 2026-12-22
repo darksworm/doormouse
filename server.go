@@ -14,30 +14,14 @@ func isSecureServer(config *ProxyConfig) bool {
 }
 
 func (p *ProxyService) Start(ctx context.Context) error {
-	// Start background health checks
-	p.healthChecker.StartBackgroundChecks(
-		ctx,
-		p.config.Machines,
-		p.config.Routes,
-		p.config.HealthCheckInterval,
-	)
-
-	// Wait for initial health checks to complete
-	p.logger.Info("Waiting for initial health checks to complete...")
-	if err := p.healthChecker.WaitForInitialChecks(ctx); err != nil {
-		return fmt.Errorf("initial health checks failed: %w", err)
+	if err := p.runInitialHealthChecks(ctx); err != nil {
+		return err
 	}
 
-	// Start background inactivity monitor
 	go p.startInactivityMonitor(ctx)
 
 	p.logger.Info("Initial health checks completed, starting HTTP server")
-
-	// Log configured routes
-	for _, route := range p.config.Routes {
-		p.logger.Info("Configured route: %s -> %s (%s)",
-			route.Name, route.Machine.Name, route.Destination)
-	}
+	p.logConfiguredRoutes()
 
 	// A failure in any one server winds down the rest, so that the first real error
 	// is what Start reports rather than whichever goroutine happens to notice the
@@ -45,10 +29,54 @@ func (p *ProxyService) Start(ctx context.Context) error {
 	ctx, cancelServers := context.WithCancel(ctx)
 	defer cancelServers()
 
-	// Bind every TCP route before serving anything, so a port clash is reported at
-	// startup rather than leaving the proxy half up.
-	errs := make(chan error, len(p.config.Routes)+1)
-	servers := 0
+	servers := &serverGroup{errs: make(chan error, len(p.config.Routes)+1)}
+	defer servers.closeTCPListeners()
+	if err := p.bindAndServeTCPRoutes(ctx, servers); err != nil {
+		return err
+	}
+
+	if err := p.bindAndServeHTTP(ctx, servers); err != nil {
+		return err
+	}
+
+	return servers.waitForEveryServer(cancelServers)
+}
+
+func (p *ProxyService) runInitialHealthChecks(ctx context.Context) error {
+	p.healthChecker.StartBackgroundChecks(
+		ctx,
+		p.config.Machines,
+		p.config.Routes,
+		p.config.HealthCheckInterval,
+	)
+
+	p.logger.Info("Waiting for initial health checks to complete...")
+	if err := p.healthChecker.WaitForInitialChecks(ctx); err != nil {
+		return fmt.Errorf("initial health checks failed: %w", err)
+	}
+	return nil
+}
+
+func (p *ProxyService) logConfiguredRoutes() {
+	for _, route := range p.config.Routes {
+		p.logger.Info("Configured route: %s -> %s (%s)",
+			route.Name, route.Machine.Name, route.Destination)
+	}
+}
+
+type serverGroup struct {
+	errs         chan error
+	started      int
+	tcpListeners []net.Listener
+}
+
+func (g *serverGroup) closeTCPListeners() {
+	for _, listener := range g.tcpListeners {
+		listener.Close()
+	}
+}
+
+func (p *ProxyService) bindAndServeTCPRoutes(ctx context.Context, servers *serverGroup) error {
 	for _, route := range p.config.Routes {
 		if !route.IsTCP() {
 			continue
@@ -59,19 +87,30 @@ func (p *ProxyService) Start(ctx context.Context) error {
 			return fmt.Errorf("could not listen on port %d for machine %s: %w",
 				route.ListenPort, route.Machine.Name, err)
 		}
-		defer listener.Close()
+		servers.tcpListeners = append(servers.tcpListeners, listener)
 
-		servers++
-		go func(listener net.Listener, route *Route) {
-			errs <- p.serveTCPRoute(ctx, listener, route)
-		}(listener, route)
+		servers.run(func() error { return p.serveTCPRoute(ctx, listener, route) })
+	}
+	return nil
+}
+
+func (p *ProxyService) bindAndServeHTTP(ctx context.Context, servers *serverGroup) error {
+	server := p.newHTTPServer()
+
+	listener, err := net.Listen("tcp", p.config.Port)
+	if err != nil {
+		return fmt.Errorf("could not listen on %s: %w", p.config.Port, err)
 	}
 
-	// Start HTTP/HTTPS server
+	servers.run(func() error { return p.serveHTTP(ctx, server, listener) })
+	return nil
+}
+
+func (p *ProxyService) newHTTPServer() *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", p.handleRequest)
 
-	server := &http.Server{
+	return &http.Server{
 		Addr:              p.config.Port,
 		Handler:           mux,
 		ReadTimeout:       p.config.ServerReadTimeout,
@@ -80,22 +119,17 @@ func (p *ProxyService) Start(ctx context.Context) error {
 		ReadHeaderTimeout: p.config.RequestHeaderTimeout,
 		MaxHeaderBytes:    1 << 20,
 	}
+}
 
-	httpListener, err := net.Listen("tcp", p.config.Port)
-	if err != nil {
-		return fmt.Errorf("could not listen on %s: %w", p.config.Port, err)
-	}
+func (g *serverGroup) run(serve func() error) {
+	g.started++
+	go func() { g.errs <- serve() }()
+}
 
-	servers++
-	go func() { errs <- p.serveHTTP(ctx, server, httpListener) }()
-
-	// Wait for every server, not just the first to finish. serveTCPRoute returns nil
-	// microseconds after cancellation, while serveHTTP is still draining in-flight
-	// requests for up to shutdownGrace; returning on that first nil would cut every
-	// response that the drain exists to protect.
+func (g *serverGroup) waitForEveryServer(cancelServers context.CancelFunc) error {
 	var firstErr error
-	for i := 0; i < servers; i++ {
-		if err := <-errs; err != nil && firstErr == nil {
+	for i := 0; i < g.started; i++ {
+		if err := <-g.errs; err != nil && firstErr == nil {
 			firstErr = err
 			cancelServers()
 		}
