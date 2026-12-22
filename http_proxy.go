@@ -24,12 +24,16 @@ func (p *ProxyService) proxyRequest(w http.ResponseWriter, r *http.Request, rout
 		return
 	}
 
-	p.newRouteProxy(route, targetURL).ServeHTTP(w, r)
+	transport := p.newBackendTransport()
+	defer transport.CloseIdleConnections()
+
+	proxy := p.newRouteProxy(route, targetURL)
+	proxy.Transport = transport
+	proxy.ServeHTTP(w, r)
 }
 
 func (p *ProxyService) newRouteProxy(route *Route, targetURL *url.URL) *httputil.ReverseProxy {
 	proxy := httputil.NewSingleHostReverseProxy(targetURL)
-	proxy.Transport = p.newBackendTransport()
 
 	originalDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {

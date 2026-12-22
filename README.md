@@ -312,7 +312,12 @@ doormouse suspends a machine when both conditions hold:
 The second condition matters. An `ssh` session is idle by nature, and a large
 upload can outlast the threshold. Neither should be cut off mid-flight.
 
-Omit the field, or set `"0s"`, to never shut the machine down.
+A raw TCP client can disconnect while its destination keeps the connection open.
+On Linux, doormouse notices this within a few minutes and stops counting the
+connection. On other systems it counts until the destination closes it.
+
+Omit the field, or set `"0s"`, to never shut the machine down. doormouse refuses
+to start with a negative value.
 
 > [!TIP]
 > An open `ssh` session holds the machine awake even while nothing is typed, so a
@@ -342,6 +347,9 @@ shutdown_command = "sudo systemctl suspend"
 The key has to be readable by the user doormouse runs as, which in the container
 is UID 1000. doormouse checks the key at startup and warns if it cannot open it,
 because the key itself is only used much later, when the machine goes idle.
+
+Connecting may take 10 seconds, and logging in and starting the command 30 more.
+A command that has started has no time limit.
 
 **Over HTTP:**
 

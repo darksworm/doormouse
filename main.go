@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"golang.org/x/crypto/ssh"
 )
 
 type HealthChecker interface {
@@ -255,11 +254,12 @@ func NewUDPWOLSender(logger Logger) *UDPWOLSender {
 }
 
 type DefaultSSHExecutor struct {
-	logger Logger
+	logger     Logger
+	startLimit time.Duration
 }
 
 func NewDefaultSSHExecutor(logger Logger) *DefaultSSHExecutor {
-	return &DefaultSSHExecutor{logger: logger}
+	return &DefaultSSHExecutor{logger: logger, startLimit: sshStartLimit}
 }
 
 func (s *DefaultSSHExecutor) ExecuteCommand(host, user, keyPath, command string) error {
@@ -268,25 +268,19 @@ func (s *DefaultSSHExecutor) ExecuteCommand(host, user, keyPath, command string)
 		return err
 	}
 
-	client, err := ssh.Dial("tcp", host, config)
+	session, err := openSSHSession(host, config, s.startLimit)
 	if err != nil {
-		return fmt.Errorf("unable to connect to SSH server: %w", err)
-	}
-	defer client.Close()
-
-	session, err := client.NewSession()
-	if err != nil {
-		return fmt.Errorf("unable to create SSH session: %w", err)
+		return err
 	}
 	defer session.Close()
 
 	s.logger.Info("Executing SSH command on %s@%s: %s", user, host, command)
-	output, err := session.CombinedOutput(command)
+	output, err := session.runWithoutLimitOnceStarted(command)
 	if err != nil {
-		return fmt.Errorf("command execution failed: %w, output: %s", err, string(output))
+		return fmt.Errorf("command execution failed: %w, output: %s", err, output)
 	}
 
-	s.logger.Info("SSH command executed successfully on %s@%s, output: %s", user, host, string(output))
+	s.logger.Info("SSH command executed successfully on %s@%s, output: %s", user, host, output)
 	return nil
 }
 
@@ -796,6 +790,10 @@ func buildMachinesAndRoutes(machineEntries []MachineEntry, routeEntries []RouteE
 			inactivityThreshold, err = time.ParseDuration(entry.InactivityThreshold)
 			if err != nil {
 				return routing{}, fmt.Errorf("invalid inactivity_threshold for machine %s: %w", entry.Name, err)
+			}
+			if inactivityThreshold < 0 {
+				return routing{}, fmt.Errorf("machine %s: inactivity_threshold must not be negative, got %q; "+
+					"leave it out or set \"0s\" to never shut the machine down", entry.Name, entry.InactivityThreshold)
 			}
 		}
 
