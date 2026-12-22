@@ -36,6 +36,20 @@ release pull requests simply stop appearing. Run
 says what to tick, checks the token can actually write to the repository before
 storing it, and prints the date it expires.
 
+## Comments
+Go code in this repository carries no comments. A comment is a sign that the
+code does not yet say it, so move the meaning into the code:
+- What a function, type, variable or field is or does: give it a name that says so. This includes Go doc comments.
+- What the next lines do: extract them into a function or a variable with that name.
+- How the code behaves in a special case, or why it is the way it is: write a test that fails when someone changes it, and name the test after the reason.
+- That this code must match other code: make it one piece of code, or write a test that fails when the two drift apart.
+
+What may stay: tool directives (`//go:build`), and a comment that starts with
+`// why:`, is at most 4 lines long, and states a fact about something outside
+this repository or a hazard that no deterministic test can catch.
+CI runs `go run ./tools/commentguard`. The file `.comment-baseline.tsv` lists
+how many old comments each file may still hold; these numbers only go down.
+
 ## Pull requests
 - Rebase on the latest `main` branch before submitting.
 - Keep commits focused; separate unrelated changes.
