@@ -12,10 +12,6 @@ import (
 	"time"
 )
 
-// --- clientResolver --------------------------------------------------------
-
-// TestClientResolverDisabled checks that a disabled resolver never reaches the
-// lookup function and never reports a hostname.
 func TestClientResolverDisabled(t *testing.T) {
 	r := newClientResolver(false)
 	r.lookupFn = func(ip string, _ time.Duration) (string, error) {
@@ -27,15 +23,12 @@ func TestClientResolverDisabled(t *testing.T) {
 	}
 }
 
-// TestClientResolverCachesPositiveResult checks that a successful lookup is
-// remembered, that its FQDN trailing dot is dropped, and that the second
-// resolve for the same IP does no further DNS work.
 func TestClientResolverCachesPositiveResult(t *testing.T) {
 	calls := 0
 	r := newClientResolver(true)
 	r.lookupFn = func(ip string, _ time.Duration) (string, error) {
 		calls++
-		return "nas.lan.", nil // trailing dot must be stripped
+		return "nas.lan.", nil
 	}
 
 	host, ok := r.resolve("192.0.2.10")
@@ -50,8 +43,6 @@ func TestClientResolverCachesPositiveResult(t *testing.T) {
 	}
 }
 
-// TestClientResolverCachesNegativeResult checks that a failed lookup is cached
-// so a network without PTR records is not re-queried on every request.
 func TestClientResolverCachesNegativeResult(t *testing.T) {
 	calls := 0
 	r := newClientResolver(true)
@@ -70,8 +61,6 @@ func TestClientResolverCachesNegativeResult(t *testing.T) {
 	}
 }
 
-// TestClientResolverNegativeTTLExpiry checks that a remembered failure is
-// retried once its shorter negative TTL has passed.
 func TestClientResolverNegativeTTLExpiry(t *testing.T) {
 	calls := 0
 	r := newClientResolver(true)
@@ -90,8 +79,6 @@ func TestClientResolverNegativeTTLExpiry(t *testing.T) {
 	}
 }
 
-// TestClientResolverDifferentIPsAreIndependent checks that caching one IP does
-// not stand in for another: each distinct IP gets its own lookup.
 func TestClientResolverDifferentIPsAreIndependent(t *testing.T) {
 	seen := map[string]bool{}
 	r := newClientResolver(true)
@@ -110,9 +97,6 @@ func TestClientResolverDifferentIPsAreIndependent(t *testing.T) {
 	}
 }
 
-// TestClientResolverCoalescesConcurrentLookups checks the single-flight path:
-// a burst of requests from one uncached IP must share a single lookup instead
-// of each request starting its own.
 func TestClientResolverCoalescesConcurrentLookups(t *testing.T) {
 	r := newClientResolver(true)
 
@@ -120,7 +104,7 @@ func TestClientResolverCoalescesConcurrentLookups(t *testing.T) {
 	var calls int32
 	r.lookupFn = func(ip string, _ time.Duration) (string, error) {
 		atomic.AddInt32(&calls, 1)
-		<-release // hold every in-flight lookup until the whole burst arrives
+		<-release
 		return ip + ".example", nil
 	}
 
@@ -135,7 +119,7 @@ func TestClientResolverCoalescesConcurrentLookups(t *testing.T) {
 			}
 		}()
 	}
-	time.Sleep(50 * time.Millisecond) // let the burst pile onto the first lookup
+	time.Sleep(50 * time.Millisecond)
 	close(release)
 	wg.Wait()
 
@@ -147,9 +131,6 @@ func TestClientResolverCoalescesConcurrentLookups(t *testing.T) {
 	}
 }
 
-// TestClientResolverEvictsOldestWhenCacheFull checks the hard cap: once the
-// cache is full of entries that are all still fresh, inserting another IP
-// evicts the oldest entry instead of growing the cache.
 func TestClientResolverEvictsOldestWhenCacheFull(t *testing.T) {
 	r := newClientResolver(true)
 	r.maxEntries = 3
@@ -162,8 +143,6 @@ func TestClientResolverEvictsOldestWhenCacheFull(t *testing.T) {
 			t.Fatalf("expected a hostname for %s", ip)
 		}
 	}
-	// The cache is at the cap and nothing has expired, so this insert has to
-	// evict rather than grow.
 	if _, ok := r.resolve("192.0.2.4"); !ok {
 		t.Fatal("expected a hostname for 192.0.2.4")
 	}
@@ -181,9 +160,6 @@ func TestClientResolverEvictsOldestWhenCacheFull(t *testing.T) {
 	}
 }
 
-// TestClientResolverPrunesExpiredBeforeEvicting checks that making room drops
-// expired entries first: a fresh entry must survive when an expired one is
-// available to free.
 func TestClientResolverPrunesExpiredBeforeEvicting(t *testing.T) {
 	r := newClientResolver(true)
 	r.maxEntries = 2
@@ -209,9 +185,6 @@ func TestClientResolverPrunesExpiredBeforeEvicting(t *testing.T) {
 	}
 }
 
-// TestClientResolverUpdateAtCapacityDoesNotEvict checks that re-storing an IP
-// that is already cached only replaces its value: it must not evict a sibling
-// entry or change the cache size.
 func TestClientResolverUpdateAtCapacityDoesNotEvict(t *testing.T) {
 	r := newClientResolver(true)
 	r.maxEntries = 2
@@ -231,11 +204,6 @@ func TestClientResolverUpdateAtCapacityDoesNotEvict(t *testing.T) {
 	}
 }
 
-// TestClientResolverRefreshedEntryLeavesTheFrontOfOrder checks that re-storing a
-// cached IP moves it to the back of the insertion order. Left at the front, a
-// freshly refreshed entry stops makeRoomLocked's expired sweep dead in its
-// tracks and then becomes the first entry evicted, so the one entry that had
-// just been resolved again was the one dropped.
 func TestClientResolverRefreshedEntryLeavesTheFrontOfOrder(t *testing.T) {
 	r := newClientResolver(true)
 	r.maxEntries = 3
@@ -245,7 +213,6 @@ func TestClientResolverRefreshedEntryLeavesTheFrontOfOrder(t *testing.T) {
 	r.store("192.0.2.2", "second.example")
 	r.store("192.0.2.3", "third.example")
 
-	// 192.0.2.1 is the oldest entry, and it is the one refreshed.
 	r.store("192.0.2.1", "renewed.example")
 	r.store("192.0.2.4", "new.example")
 
@@ -263,18 +230,12 @@ func TestClientResolverRefreshedEntryLeavesTheFrontOfOrder(t *testing.T) {
 	}
 }
 
-// TestClientResolverDefaultCapIs8192 pins the production cap so a test-only
-// override cannot quietly become the shipped value.
 func TestClientResolverDefaultCapIs8192(t *testing.T) {
 	if got := newClientResolver(true).maxEntries; got != 8192 {
 		t.Fatalf("default maxEntries = %d, want 8192", got)
 	}
 }
 
-// --- lookupClientAddr ------------------------------------------------------
-
-// blockingResolver never answers a query: its dial blocks until the lookup's
-// own context is done, which is exactly what a dead DNS server looks like.
 func blockingResolver() *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
@@ -285,9 +246,6 @@ func blockingResolver() *net.Resolver {
 	}
 }
 
-// TestLookupClientAddrHonoursTimeout checks that the timeout bounds the DNS
-// lookup itself: the call must fail near the deadline rather than waiting on
-// the resolver to give up on its own.
 func TestLookupClientAddrHonoursTimeout(t *testing.T) {
 	const timeout = 50 * time.Millisecond
 
@@ -312,8 +270,6 @@ func TestLookupClientAddrHonoursTimeout(t *testing.T) {
 	}
 }
 
-// TestLookupClientAddrPropagatesResolverError checks that a resolver failure is
-// returned as an error, which is what puts the IP in the negative cache.
 func TestLookupClientAddrPropagatesResolverError(t *testing.T) {
 	unreachable := &net.Resolver{
 		PreferGo: true,
@@ -326,10 +282,6 @@ func TestLookupClientAddrPropagatesResolverError(t *testing.T) {
 	}
 }
 
-// --- clientAddr ------------------------------------------------------------
-
-// TestClientAddrWithHostname checks that a resolved hostname is appended to the
-// remote address in the request log.
 func TestClientAddrWithHostname(t *testing.T) {
 	tp := newTestProxy(t, nil)
 	tp.svc.clientResolver = newClientResolver(true)
@@ -348,8 +300,6 @@ func TestClientAddrWithHostname(t *testing.T) {
 	}
 }
 
-// TestClientAddrUnresolvableAndForwarded checks that a failed lookup leaves the
-// plain remote address in place, and that X-Forwarded-For is still reported.
 func TestClientAddrUnresolvableAndForwarded(t *testing.T) {
 	tp := newTestProxy(t, nil)
 	tp.svc.clientResolver = newClientResolver(true)
@@ -369,8 +319,6 @@ func TestClientAddrUnresolvableAndForwarded(t *testing.T) {
 	}
 }
 
-// TestClientAddrLookupDisabled checks the default path: with the resolver off,
-// the log gets the bare remote address and no DNS work happens.
 func TestClientAddrLookupDisabled(t *testing.T) {
 	tp := newTestProxy(t, nil)
 	tp.svc.clientResolver = newClientResolver(false)
@@ -386,8 +334,6 @@ func TestClientAddrLookupDisabled(t *testing.T) {
 	}
 }
 
-// TestClientIP checks that the bare IP is split off an "ip:port" remote
-// address, for IPv6 as well as IPv4, and passed through when it cannot split.
 func TestClientIP(t *testing.T) {
 	if got := clientIP("172.23.0.3:57648"); got != "172.23.0.3" {
 		t.Fatalf("clientIP = %q, want 172.23.0.3", got)
@@ -400,11 +346,6 @@ func TestClientIP(t *testing.T) {
 	}
 }
 
-// --- config -----------------------------------------------------------------
-
-// TestLoadConfigClientHostnameLookup checks that hostname lookup is off unless
-// the key is set to true: an absent key and an explicit false both disable it,
-// and only an explicit true enables it.
 func TestLoadConfigClientHostnameLookup(t *testing.T) {
 	cfg, err := LoadConfig(writeTempConfig(t, machinesRoutesConfig), RealClock{})
 	if err != nil {
@@ -414,7 +355,6 @@ func TestLoadConfigClientHostnameLookup(t *testing.T) {
 		t.Error("client_hostname_lookup must default to false when absent")
 	}
 
-	// The key must sit in the top-level section, before any [[machines]] table.
 	disabled := "client_hostname_lookup = false\n" + strings.TrimLeft(machinesRoutesConfig, "\n")
 	cfg, err = LoadConfig(writeTempConfig(t, disabled), RealClock{})
 	if err != nil {
@@ -434,16 +374,12 @@ func TestLoadConfigClientHostnameLookup(t *testing.T) {
 	}
 }
 
-// --- test helpers for the resolver's internals ------------------------------
-
-// cacheSize reports how many entries the resolver currently remembers.
 func (r *clientResolver) cacheSize() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return len(r.cache)
 }
 
-// hasKey reports whether ip currently has an entry in the cache.
 func (r *clientResolver) hasKey(ip string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -451,14 +387,12 @@ func (r *clientResolver) hasKey(ip string) bool {
 	return ok
 }
 
-// hostnameFor returns the remembered hostname for ip, "" if it has none.
 func (r *clientResolver) hostnameFor(ip string) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.cache[ip].hostname
 }
 
-// inFlightKeys lists the IPs that currently have a lookup in flight.
 func (r *clientResolver) inFlightKeys() []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -469,7 +403,6 @@ func (r *clientResolver) inFlightKeys() []string {
 	return keys
 }
 
-// ageKey backdates an entry's resolved time by age so it reads as expired.
 func (r *clientResolver) ageKey(ip string, age time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
