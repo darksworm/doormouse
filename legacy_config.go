@@ -9,11 +9,6 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// MigrateConfigFile writes the machines + routes translation of a legacy config
-// next to the original, so an operator can adopt it with a single mv. The original
-// is never touched: it is often bind-mounted read-only or checked into a config
-// repo, and rewriting it would silently drop every comment. If the sidecar cannot
-// be written, the translation is logged instead so nothing is lost.
 func MigrateConfigFile(path string, logger Logger) {
 	var config Config
 	if _, err := toml.DecodeFile(path, &config); err != nil {
@@ -23,16 +18,26 @@ func MigrateConfigFile(path string, logger Logger) {
 		return
 	}
 
+	migrated, err := encodeAsMachinesAndRoutes(config)
+	if err != nil {
+		logger.Error("Could not translate the legacy config: %v", err)
+		return
+	}
+	writeMigratedSidecarOrLogIt(path, migrated, logger)
+}
+
+func encodeAsMachinesAndRoutes(config Config) (string, error) {
 	config.Machines, config.Routes = migrateLegacyTargets(config.Targets)
 	config.Targets = nil
 
 	var buf bytes.Buffer
 	if err := toml.NewEncoder(&buf).Encode(config); err != nil {
-		logger.Error("Could not translate the legacy config: %v", err)
-		return
+		return "", err
 	}
-	migrated := dropUnsetIntKeys(buf.String())
+	return dropUnsetIntKeys(buf.String()), nil
+}
 
+func writeMigratedSidecarOrLogIt(path, migrated string, logger Logger) {
 	ext := filepath.Ext(path)
 	migratedPath := strings.TrimSuffix(path, ext) + ".migrated" + ext
 
@@ -62,38 +67,41 @@ func dropUnsetIntKeys(encoded string) string {
 	return strings.Join(kept, "\n")
 }
 
-// migrateLegacyTargets translates [[targets]] blocks into the machines + routes
-// form. Each legacy target was a machine and a route rolled into one, so it
-// becomes exactly one of each.
 func migrateLegacyTargets(targets []Target) ([]MachineEntry, []RouteEntry) {
 	machines := make([]MachineEntry, 0, len(targets))
 	routes := make([]RouteEntry, 0, len(targets))
 
 	for _, target := range targets {
-		machines = append(machines, MachineEntry{
-			Name:                 target.Name,
-			MacAddress:           target.MacAddress,
-			BroadcastIP:          target.BroadcastIP,
-			WolPort:              target.WolPort,
-			HealthCheck:          target.HealthEndpoint,
-			SSHHost:              target.SSHHost,
-			SSHUser:              target.SSHUser,
-			SSHKeyPath:           target.SSHKeyPath,
-			ShutdownCommand:      target.ShutdownCommand,
-			ShutdownHTTPUrl:      target.ShutdownHTTPUrl,
-			ShutdownHTTPMethod:   target.ShutdownHTTPMethod,
-			ShutdownHTTPOKStatus: target.ShutdownHTTPOKStatus,
-			InactivityThreshold:  target.InactivityThreshold,
-		})
-		routes = append(routes, RouteEntry{
-			Machine:     target.Name,
-			Hostname:    target.Hostname,
-			Destination: target.Destination,
-			// A legacy health_endpoint gated both waking and forwarding, so it
-			// becomes the machine's liveness check and this route's readiness check.
-			HealthCheck: target.HealthEndpoint,
-		})
+		machines = append(machines, machineOfLegacyTarget(target))
+		routes = append(routes, routeOfLegacyTarget(target))
 	}
 
 	return machines, routes
+}
+
+func machineOfLegacyTarget(target Target) MachineEntry {
+	return MachineEntry{
+		Name:                 target.Name,
+		MacAddress:           target.MacAddress,
+		BroadcastIP:          target.BroadcastIP,
+		WolPort:              target.WolPort,
+		HealthCheck:          target.HealthEndpoint,
+		SSHHost:              target.SSHHost,
+		SSHUser:              target.SSHUser,
+		SSHKeyPath:           target.SSHKeyPath,
+		ShutdownCommand:      target.ShutdownCommand,
+		ShutdownHTTPUrl:      target.ShutdownHTTPUrl,
+		ShutdownHTTPMethod:   target.ShutdownHTTPMethod,
+		ShutdownHTTPOKStatus: target.ShutdownHTTPOKStatus,
+		InactivityThreshold:  target.InactivityThreshold,
+	}
+}
+
+func routeOfLegacyTarget(target Target) RouteEntry {
+	return RouteEntry{
+		Machine:     target.Name,
+		Hostname:    target.Hostname,
+		Destination: target.Destination,
+		HealthCheck: target.HealthEndpoint,
+	}
 }
