@@ -46,37 +46,37 @@ func afterLogin(t *testing.T, handle func(<-chan ssh.NewChannel)) func(net.Conn)
 	}
 }
 
-func executeWithLoginLimit(t *testing.T, addr string, limit time.Duration) error {
+func executeWithStartLimit(t *testing.T, addr string, limit time.Duration) error {
 	t.Helper()
 	_, keyPath := s1Key(t)
 	executor := NewDefaultSSHExecutor(noopLogger{})
-	executor.loginLimit = limit
+	executor.startLimit = limit
 	result := make(chan error, 1)
 	go func() { result <- executor.ExecuteCommand(addr, "operator", keyPath, "suspend now") }()
 	select {
 	case err := <-result:
 		return err
 	case <-time.After(10 * time.Second):
-		t.Fatalf("ExecuteCommand still runs 10s after a login limit of %v", limit)
+		t.Fatalf("ExecuteCommand still runs 10s after a start limit of %v", limit)
 		return nil
 	}
 }
 
-func TestExecuteCommand_HostThatNeverSpeaksSSHFailsAtTheLoginLimit(t *testing.T) {
+func TestExecuteCommand_HostThatNeverSpeaksSSHFailsAtTheStartLimit(t *testing.T) {
 	silent := sshHostThat(t, func(net.Conn) {})
 
-	err := executeWithLoginLimit(t, silent, 100*time.Millisecond)
+	err := executeWithStartLimit(t, silent, 100*time.Millisecond)
 
 	if !errors.Is(err, os.ErrDeadlineExceeded) || !strings.HasPrefix(err.Error(), "unable to connect to SSH server: ") {
 		t.Errorf("got error %v, want a connect error that wraps a timeout", err)
 	}
 }
 
-func TestExecuteCommand_HostThatNeverOpensTheSessionFailsAtTheLoginLimit(t *testing.T) {
+func TestExecuteCommand_HostThatNeverOpensTheSessionFailsAtTheStartLimit(t *testing.T) {
 	loggedIn := make(chan struct{})
 	stuck := sshHostThat(t, afterLogin(t, func(<-chan ssh.NewChannel) { close(loggedIn) }))
 
-	err := executeWithLoginLimit(t, stuck, 2*time.Second)
+	err := executeWithStartLimit(t, stuck, 2*time.Second)
 
 	select {
 	case <-loggedIn:
@@ -88,7 +88,30 @@ func TestExecuteCommand_HostThatNeverOpensTheSessionFailsAtTheLoginLimit(t *test
 	}
 }
 
-func TestExecuteCommand_CommandMayRunLongerThanTheLoginLimit(t *testing.T) {
+func TestExecuteCommand_HostThatNeverAnswersTheCommandFailsAtTheStartLimit(t *testing.T) {
+	asked := make(chan struct{})
+	stuck := sshHostThat(t, afterLogin(t, func(channels <-chan ssh.NewChannel) {
+		_, requests, err := (<-channels).Accept()
+		if err != nil {
+			return
+		}
+		<-requests
+		close(asked)
+	}))
+
+	err := executeWithStartLimit(t, stuck, 2*time.Second)
+
+	select {
+	case <-asked:
+	default:
+		t.Fatal("the command was not sent before the limit")
+	}
+	if err == nil || !strings.HasPrefix(err.Error(), "command execution failed: ") {
+		t.Errorf("got error %v, want a command error", err)
+	}
+}
+
+func TestExecuteCommand_CommandMayRunLongerThanTheStartLimit(t *testing.T) {
 	const limit = 2 * time.Second
 	slow := sshHostThat(t, afterLogin(t, func(channels <-chan ssh.NewChannel) {
 		session, requests, err := (<-channels).Accept()
@@ -101,12 +124,29 @@ func TestExecuteCommand_CommandMayRunLongerThanTheLoginLimit(t *testing.T) {
 		_ = session.Close()
 	}))
 
-	if err := executeWithLoginLimit(t, slow, limit); err != nil {
+	if err := executeWithStartLimit(t, slow, limit); err != nil {
 		t.Errorf("the command was cut: %v", err)
 	}
 }
 
-func TestSSHLimits_TenSecondsToConnectAndThirtyToLogIn(t *testing.T) {
+func TestSSHConnect_StopsAtTheConfiguredTimeout(t *testing.T) {
+	_, keyPath := s1Key(t)
+	config, err := sshClientConfig("operator", keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Timeout = time.Nanosecond
+	accepting := sshHostThat(t, func(conn net.Conn) { conn.Close() })
+
+	_, err = openSSHSession(accepting, config, time.Minute)
+
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Errorf("got error %v, want a connect timeout", err)
+	}
+}
+
+func TestSSHLimits_TenSecondsToConnectAndThirtyToStartTheCommand(t *testing.T) {
 	_, keyPath := s1Key(t)
 	config, err := sshClientConfig("operator", keyPath)
 	if err != nil {
@@ -116,7 +156,7 @@ func TestSSHLimits_TenSecondsToConnectAndThirtyToLogIn(t *testing.T) {
 	if config.Timeout != 10*time.Second {
 		t.Errorf("connect limit = %v, want 10s", config.Timeout)
 	}
-	if got := NewDefaultSSHExecutor(noopLogger{}).loginLimit; got != 30*time.Second {
-		t.Errorf("login limit = %v, want 30s", got)
+	if got := NewDefaultSSHExecutor(noopLogger{}).startLimit; got != 30*time.Second {
+		t.Errorf("start limit = %v, want 30s", got)
 	}
 }

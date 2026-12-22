@@ -255,11 +255,11 @@ func NewUDPWOLSender(logger Logger) *UDPWOLSender {
 
 type DefaultSSHExecutor struct {
 	logger     Logger
-	loginLimit time.Duration
+	startLimit time.Duration
 }
 
 func NewDefaultSSHExecutor(logger Logger) *DefaultSSHExecutor {
-	return &DefaultSSHExecutor{logger: logger, loginLimit: sshLoginLimit}
+	return &DefaultSSHExecutor{logger: logger, startLimit: sshStartLimit}
 }
 
 func (s *DefaultSSHExecutor) ExecuteCommand(host, user, keyPath, command string) error {
@@ -268,20 +268,19 @@ func (s *DefaultSSHExecutor) ExecuteCommand(host, user, keyPath, command string)
 		return err
 	}
 
-	client, session, err := openSSHSession(host, config, s.loginLimit)
+	session, err := openSSHSession(host, config, s.startLimit)
 	if err != nil {
 		return err
 	}
-	defer client.Close()
 	defer session.Close()
 
 	s.logger.Info("Executing SSH command on %s@%s: %s", user, host, command)
-	output, err := session.CombinedOutput(command)
+	output, err := session.runWithoutLimitOnceStarted(command)
 	if err != nil {
-		return fmt.Errorf("command execution failed: %w, output: %s", err, string(output))
+		return fmt.Errorf("command execution failed: %w, output: %s", err, output)
 	}
 
-	s.logger.Info("SSH command executed successfully on %s@%s, output: %s", user, host, string(output))
+	s.logger.Info("SSH command executed successfully on %s@%s, output: %s", user, host, output)
 	return nil
 }
 

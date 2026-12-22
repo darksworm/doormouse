@@ -348,8 +348,8 @@ The key has to be readable by the user doormouse runs as, which in the container
 is UID 1000. doormouse checks the key at startup and warns if it cannot open it,
 because the key itself is only used much later, when the machine goes idle.
 
-Connecting may take 10 seconds, and logging in 30 more. The command itself has no
-time limit.
+Connecting may take 10 seconds, and logging in and starting the command 30 more.
+A command that has started has no time limit.
 
 **Over HTTP:**
 
