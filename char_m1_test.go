@@ -190,6 +190,11 @@ func m1CoverDir(t *testing.T) string {
 
 func (b m1Binary) start(t *testing.T, args ...string) *m1Process {
 	t.Helper()
+	return b.startWithInput(t, nil, args...)
+}
+
+func (b m1Binary) startWithInput(t *testing.T, input io.Reader, args ...string) *m1Process {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), m1Timeout)
 	p := &m1Process{
 		cmd:    exec.CommandContext(ctx, string(b), args...),
@@ -199,6 +204,7 @@ func (b m1Binary) start(t *testing.T, args ...string) *m1Process {
 	p.cmd.Dir = t.TempDir()
 	p.cmd.Env = append(os.Environ(), "GOCOVERDIR="+m1CoverDir(t))
 	p.cmd.Stderr = p.stderr
+	p.cmd.Stdin = input
 	if err := p.cmd.Start(); err != nil {
 		cancel()
 		t.Fatal(err)
@@ -225,6 +231,7 @@ func TestChar_M1_Main(t *testing.T) {
 	t.Run("TakenPortFails", binary.takenPortFails)
 	t.Run("LegacyConfigIsMigratedThenServed", binary.legacyConfigIsMigratedThenServed)
 	t.Run("LegacyConfigIsMigratedBeforeItIsValidated", binary.legacyConfigIsMigratedBeforeItIsValidated)
+	t.Run("PipedLegacyConfigIsUsedUpByTheMigration", binary.pipedLegacyConfigIsUsedUpByTheMigration)
 	t.Run("UnreadableSSHKeyIsAWarningBeforeTheStart", binary.unreadableSSHKeyIsAWarning)
 }
 
@@ -321,6 +328,28 @@ func (b m1Binary) legacyConfigIsMigratedBeforeItIsValidated(t *testing.T) {
 	m1MustHaveMigrated(t, path)
 }
 
+func (b m1Binary) pipedLegacyConfigIsUsedUpByTheMigration(t *testing.T) {
+	config, err := os.ReadFile(m1Config{blocks: m1LegacyTarget, timeout: "1m"}.write(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "piped.toml")
+	if err := os.Symlink("/dev/stdin", path); err != nil {
+		t.Fatal(err)
+	}
+	p := b.startWithInput(t, bytes.NewReader(config), path)
+	waitFor(t, m1Timeout, "doormouse to listen or to exit", func() bool {
+		return p.hasExited() || m1ListenLine.MatchString(p.stderr.String())
+	})
+	if !p.hasExited() {
+		p.signal(t, syscall.SIGTERM)
+	}
+	p.mustExit(t, 1, m1FirstLine,
+		"[INFO] This config uses the legacy [[targets]] format",
+		"Failed to load config: invalid timeout: ")
+	m1MustHaveMigrated(t, path)
+}
+
 func m1MustHaveMigrated(t *testing.T, path string) {
 	t.Helper()
 	migrated, err := os.ReadFile(strings.TrimSuffix(path, ".toml") + ".migrated.toml")
@@ -367,6 +396,19 @@ func TestChar_M1_WarnUnreadableSSHKeys_LogsTheReasonAsAnError(t *testing.T) {
 		m1MustEqual(t, logger.error, []string{m1KeyWarning("nas", path, reason)})
 		m1MustEqual(t, logger.info, nil)
 	}
+}
+
+func TestChar_M1_WarnUnreadableSSHKeys_LogsThatPermissionIsDenied(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ssh_key")
+	if err := os.WriteFile(path, []byte("not-a-real-key"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(path); err == nil {
+		t.Skip("this user can read a 0000 file")
+	}
+	logger := &startupLogger{}
+	warnUnreadableSSHKeys(sshKeyConfig(path), logger)
+	m1MustEqual(t, logger.error, []string{m1KeyWarning("nas", path, "open "+path+": permission denied")})
 }
 
 func TestChar_M1_WarnUnreadableSSHKeys_ChecksEveryMachine(t *testing.T) {
