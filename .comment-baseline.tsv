@@ -1,0 +1,19 @@
+# Unmarked comment groups allowed per Go file. A file that is not listed may have none. '*' means not guarded yet.
+why-budget	17
+client_resolver_test.go	35
+e2e/container_test.go	6
+e2e/harness_test.go	8
+e2e/testdata/backend/main.go	6
+client_resolver.go	*
+health_check.go	*
+http_proxy.go	*
+http_route.go	*
+idle_shutdown.go	*
+legacy_config.go	*
+main.go	*
+main_test.go	*
+server.go	*
+ssh_client.go	*
+startup.go	*
+tcp_route.go	*
+wol_interfaces.go	*

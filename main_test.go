@@ -29,18 +29,12 @@ import (
 	"time"
 )
 
-// ---------------------------------------------------------------------------
-// ManualClock — controllable clock for tests
-// ---------------------------------------------------------------------------
-
 type ManualClock struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	now     time.Time
-	tickers []*manualTicker
-	timers  []*manualTimer
-	// Counts every ticker and timer ever created. Advance prunes fired timers,
-	// so a live count would let BlockUntil's target move backwards.
+	mu         sync.Mutex
+	cond       *sync.Cond
+	now        time.Time
+	tickers    []*manualTicker
+	timers     []*manualTimer
 	registered int
 }
 
@@ -104,8 +98,8 @@ func (c *ManualClock) After(d time.Duration) <-chan time.Time {
 	return timer.ch
 }
 
-// BlockUntil blocks until at least n tickers+timers have been registered.
-// Always call this before Advance to avoid racing ahead of goroutines registering their time objects.
+// why: call BlockUntil before Advance, or Advance races goroutines that have
+// not registered their tickers and timers yet.
 func (c *ManualClock) BlockUntil(n int) {
 	c.mu.Lock()
 	for c.registered < n {
@@ -121,14 +115,12 @@ func (c *ManualClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 	now := c.now
 
-	// Collect channels to send on.
 	var sends []chan time.Time
 
 	for _, t := range c.tickers {
 		t.mu.Lock()
 		if !t.stopped && !t.nextAt.After(now) {
 			sends = append(sends, t.ch)
-			// Advance nextAt by d intervals to keep period correct.
 			for !t.nextAt.After(now) {
 				t.nextAt = t.nextAt.Add(t.d)
 			}
@@ -158,8 +150,6 @@ func (c *ManualClock) Advance(d time.Duration) {
 }
 
 func TestManualClock_BlockUntilCountSurvivesFiredTimers(t *testing.T) {
-	// Advance prunes fired timers, so BlockUntil must count registrations rather
-	// than live objects — otherwise a cumulative wait blocks forever.
 	c := newManualClock(time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC))
 	c.After(time.Second)
 	c.NewTicker(time.Second)
@@ -178,15 +168,11 @@ func TestManualClock_BlockUntilCountSurvivesFiredTimers(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Mock implementations
-// ---------------------------------------------------------------------------
-
 type mockHealthChecker struct {
 	mu         sync.Mutex
 	result     bool
 	checkCount int
-	hosts      []string // the host each check was asked to send
+	hosts      []string
 }
 
 func (m *mockHealthChecker) setResult(v bool) {
@@ -229,8 +215,8 @@ type mockWOLSender struct {
 	mu     sync.Mutex
 	calls  []wolCall
 	err    error
-	errFor map[string]error // per-MAC failures, for a machine with several interfaces
-	signal chan struct{}    // receives on each call, for synchronisation
+	errFor map[string]error
+	signal chan struct{}
 }
 
 func newMockWOLSender() *mockWOLSender {
@@ -264,8 +250,6 @@ func (m *mockWOLSender) callCount() int {
 	return len(m.calls)
 }
 
-// waitFor polls cond until it holds, for synchronising on mock side effects that
-// have no dedicated signal. Uses real time: this is harness scheduling, not logic under test.
 func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -278,7 +262,6 @@ func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool)
 	t.Fatalf("timed out waiting for %s", desc)
 }
 
-// waitForCalls blocks until at least n WOL calls have been recorded, or timeout elapses.
 func (m *mockWOLSender) waitForCalls(t *testing.T, n int, timeout time.Duration) {
 	t.Helper()
 	deadline := time.After(timeout)
@@ -370,10 +353,6 @@ func TestLogStartup_LogsDoormouseVersionAtInfoLevel(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Test helpers
-// ---------------------------------------------------------------------------
-
 type testProxy struct {
 	svc     *ProxyService
 	clock   *ManualClock
@@ -388,9 +367,6 @@ type testProxy struct {
 const testHostname = "server.local"
 const testMachineName = "server"
 
-// newTestProxy builds a ProxyService with one machine and one route pointing at
-// it, all mocks, and optionally a real httptest backend. Pass backendHandler=nil
-// for tests that don't proxy.
 func newTestProxy(t *testing.T, backendHandler http.Handler) *testProxy {
 	t.Helper()
 
@@ -406,7 +382,7 @@ func newTestProxy(t *testing.T, backendHandler http.Handler) *testProxy {
 		t.Cleanup(backend.Close)
 		backendURL = backend.URL
 	} else {
-		backendURL = "http://127.0.0.1:19999" // unused port
+		backendURL = "http://127.0.0.1:19999"
 	}
 
 	machineState := &Machine{
@@ -449,10 +425,6 @@ func newTestProxy(t *testing.T, backendHandler http.Handler) *testProxy {
 	return &testProxy{svc: svc, clock: clock, health: health, wol: wol, ssh: ssh, machine: machineState, route: route, backend: backend}
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests — pure logic
-// ---------------------------------------------------------------------------
-
 func TestRouteForRequest(t *testing.T) {
 	tp := newTestProxy(t, nil)
 
@@ -484,7 +456,7 @@ func TestRouteForRequest(t *testing.T) {
 func TestHealthCacheStatus_HealthyFresh(t *testing.T) {
 	tp := newTestProxy(t, nil)
 	tp.machine.IsHealthy = true
-	tp.machine.LastCheck = tp.clock.Now().Add(-5 * time.Second) // 5s ago, cache=10s
+	tp.machine.LastCheck = tp.clock.Now().Add(-5 * time.Second)
 
 	cached, reason := tp.svc.healthCacheStatus(tp.machine)
 	if !cached {
@@ -495,7 +467,7 @@ func TestHealthCacheStatus_HealthyFresh(t *testing.T) {
 func TestHealthCacheStatus_HealthyExpired(t *testing.T) {
 	tp := newTestProxy(t, nil)
 	tp.machine.IsHealthy = true
-	tp.machine.LastCheck = tp.clock.Now().Add(-15 * time.Second) // 15s ago, cache=10s
+	tp.machine.LastCheck = tp.clock.Now().Add(-15 * time.Second)
 
 	cached, _ := tp.svc.healthCacheStatus(tp.machine)
 	if cached {
@@ -517,7 +489,6 @@ func TestHealthCacheStatus_Unhealthy(t *testing.T) {
 func TestHealthCacheStatus_NoCheck(t *testing.T) {
 	tp := newTestProxy(t, nil)
 	tp.machine.IsHealthy = false
-	// LastCheck is zero value
 
 	cached, reason := tp.svc.healthCacheStatus(tp.machine)
 	if cached {
@@ -570,7 +541,7 @@ func TestCheckInactiveTargets_Active_NoShutdown(t *testing.T) {
 
 	tp.machine.mu.Lock()
 	tp.machine.IsHealthy = true
-	tp.machine.LastActivity = tp.clock.Now().Add(-5 * time.Minute) // well within threshold
+	tp.machine.LastActivity = tp.clock.Now().Add(-5 * time.Minute)
 	tp.machine.mu.Unlock()
 
 	tp.svc.checkInactiveMachines()
@@ -584,7 +555,6 @@ func TestCheckInactiveTargets_Active_NoShutdown(t *testing.T) {
 
 func TestCheckInactiveTargets_NoThreshold_NoShutdown(t *testing.T) {
 	tp := newTestProxy(t, nil)
-	// InactivityThreshold is unset by default in newTestProxy
 
 	tp.machine.mu.Lock()
 	tp.machine.IsHealthy = true
@@ -601,9 +571,6 @@ func TestCheckInactiveTargets_NoThreshold_NoShutdown(t *testing.T) {
 }
 
 func TestCheckInactiveMachines_TrafficOnOneRouteKeepsTheMachineAlive(t *testing.T) {
-	// Two routes to one box used to mean two targets with the same MAC, each with
-	// its own inactivity clock. The quiet clock would suspend the machine while the
-	// busy one was still serving.
 	tp := newTestProxy(t, nil)
 	tp.machine.Config.InactivityThreshold = 30 * time.Minute
 
@@ -620,7 +587,6 @@ func TestCheckInactiveMachines_TrafficOnOneRouteKeepsTheMachineAlive(t *testing.
 	tp.machine.IsHealthy = true
 	tp.machine.mu.Unlock()
 
-	// An hour passes with traffic arriving only on the busy route.
 	for i := 0; i < 4; i++ {
 		tp.clock.Advance(15 * time.Minute)
 		tp.machine.mu.Lock()
@@ -675,7 +641,7 @@ func TestShutdownTarget_HTTP_Success(t *testing.T) {
 	defer backend.Close()
 
 	tp := newTestProxy(t, nil)
-	tp.machine.Config.SSHHost = "" // clear SSH config
+	tp.machine.Config.SSHHost = ""
 	tp.machine.Config.SSHUser = ""
 	tp.machine.Config.SSHKeyPath = ""
 	tp.machine.Config.ShutdownCommand = ""
@@ -745,7 +711,7 @@ func TestShutdownTarget_HTTP_CustomOKStatus_Mismatch(t *testing.T) {
 	tp.machine.Config.SSHKeyPath = ""
 	tp.machine.Config.ShutdownCommand = ""
 	tp.machine.Config.ShutdownHTTPUrl = backend.URL + "/shutdown"
-	tp.machine.Config.ShutdownHTTPOKStatus = 202 // expects 202, gets 200
+	tp.machine.Config.ShutdownHTTPOKStatus = 202
 
 	err := tp.svc.shutdownMachine(testMachineName)
 	if err == nil {
@@ -766,10 +732,6 @@ func TestShutdownTarget_NoConfig(t *testing.T) {
 		t.Fatal("expected error when no shutdown config, got nil")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// LoadConfig tests
-// ---------------------------------------------------------------------------
 
 func writeTempConfig(t *testing.T, content string) string {
 	t.Helper()
@@ -797,8 +759,6 @@ broadcast_ip = "255.255.255.255"
 wol_port = 9
 `
 
-// mustContain fails unless err is non-nil and mentions each fragment. Config errors
-// are read by an operator at startup, so what they say is the feature.
 func mustContain(t *testing.T, err error, fragments ...string) {
 	t.Helper()
 	if err == nil {
@@ -820,9 +780,6 @@ health_cache_duration = "10s"
 `
 
 func TestLoadConfig_MachineNeedsAHealthCheck(t *testing.T) {
-	// Without it every Check hits checkHTTP with an empty endpoint, fails with
-	// `unsupported protocol scheme ""`, and leaves the machine permanently unhealthy:
-	// every request then wakes it, spraying WOL for the whole timeout before a 503.
 	_, err := LoadConfig(writeTempConfig(t, machineAndRouteHeader+`
 [[machines]]
 name = "nas"
@@ -838,9 +795,6 @@ destination = "http://nas.local"
 }
 
 func TestLoadConfig_TCPRouteDestinationMustCarryAPort(t *testing.T) {
-	// An explicit health_check skipped the only code path that validated destination,
-	// so this used to load and then fail per connection — after the client had been
-	// accepted and the machine woken.
 	_, err := LoadConfig(writeTempConfig(t, machineAndRouteHeader+`
 [[machines]]
 name = "nas"
@@ -857,9 +811,6 @@ health_check = "tcp://nas.local:22"
 }
 
 func TestLoadConfig_HTTPRouteDestinationMustBeAnHTTPURL(t *testing.T) {
-	// url.Parse accepts "nas.local:2342" happily — as scheme "nas.local" with opaque
-	// body "2342", since dots are legal in scheme names. The reverse proxy is then
-	// built on nonsense and 502s every request with nothing explaining why.
 	_, err := LoadConfig(writeTempConfig(t, machineAndRouteHeader+`
 [[machines]]
 name = "nas"
@@ -876,9 +827,6 @@ health_check = "tcp://nas.local:2342"
 }
 
 func TestLoadConfig_RejectsUnknownKeys(t *testing.T) {
-	// BurntSushi reports unmatched keys through MetaData.Undecoded, which LoadConfig
-	// used to discard. A misspelling therefore decoded silently into a zero value,
-	// which is how an empty health_check gets into a config in the first place.
 	_, err := LoadConfig(writeTempConfig(t, machineAndRouteHeader+`
 [[machines]]
 name = "nas"
@@ -894,8 +842,6 @@ destination = "http://nas.local"
 }
 
 func TestLoadConfig_MachineKeyBelowAnInterfaceBlockExplainsTheOrdering(t *testing.T) {
-	// TOML hands health_check to the interface above it. Reported as a bare
-	// unknown key, that reads like a typo in a key that is spelled correctly.
 	_, err := LoadConfig(writeTempConfig(t, machineAndRouteHeader+`
 [[machines]]
 name = "nas"
@@ -924,10 +870,6 @@ health_chek = "tcp://nas.local:22"
 }
 
 func TestLoadConfig_MachineHealthCheckMustCarryAUsableScheme(t *testing.T) {
-	// Requiring the key to be non-empty is not enough: Check routes tcp:// to a dialer
-	// and everything else to an HTTP client, so a bare "nas.local:22" is parsed as a
-	// URL with scheme "nas.local" and fails every single check. That is the same
-	// permanently-unhealthy machine as an empty value, reached a different way.
 	_, err := LoadConfig(writeTempConfig(t, machineAndRouteHeader+`
 [[machines]]
 name = "nas"
@@ -943,8 +885,6 @@ destination = "http://nas.local"
 }
 
 func TestLoadConfig_RouteHealthCheckMustCarryAUsableScheme(t *testing.T) {
-	// A derived route check is always tcp://host:port, so only an explicit one can be
-	// malformed — and an explicit one is exactly what skips the derivation path.
 	_, err := LoadConfig(writeTempConfig(t, machineAndRouteHeader+`
 [[machines]]
 name = "nas"
@@ -961,7 +901,6 @@ health_check = "nas.local:2342/ping"
 }
 
 func TestLoadConfig_TCPHealthCheckMustCarryAPort(t *testing.T) {
-	// tcp:// goes straight to SplitHostPort at dial time; catch a missing port here.
 	_, err := LoadConfig(writeTempConfig(t, machineAndRouteHeader+`
 [[machines]]
 name = "nas"
@@ -977,7 +916,6 @@ destination = "http://nas.local"
 }
 
 func TestLoadConfig_AcceptsEveryUsableHealthCheckScheme(t *testing.T) {
-	// The three forms the checker actually understands must keep loading.
 	for _, check := range []string{
 		"tcp://nas.local:22",
 		"http://nas.local/ping",
@@ -999,17 +937,12 @@ destination = "http://nas.local"
 }
 
 func TestLoadConfig_AcceptsTheShippedExampleConfig(t *testing.T) {
-	// The documented example must survive every rule added here, or the rules are
-	// wrong. Guards the strict unknown-key check against the config we ship.
 	if _, err := LoadConfig("config.toml", RealClock{}); err != nil {
 		t.Fatalf("the shipped config.toml no longer loads: %v", err)
 	}
 }
 
 func TestMigrateConfigFile_OutputLoadsUnderTheSameRules(t *testing.T) {
-	// The sidecar is offered to operators as a drop-in replacement, so it has to pass
-	// the validation the loader now applies. A migration that emits a config the
-	// loader rejects is worse than no migration at all.
 	path := writeTempConfig(t, validConfig)
 	MigrateConfigFile(path, &recordingLogger{})
 
@@ -1024,9 +957,6 @@ func TestMigrateConfigFile_OutputLoadsUnderTheSameRules(t *testing.T) {
 }
 
 func TestLoadConfig_LegacyTargetWithoutHealthEndpointIsRejected(t *testing.T) {
-	// A legacy target with no health_endpoint migrates to a machine with no
-	// health_check, which is exactly the permanently-unhealthy case above. It should
-	// fail at load, and the message should name the key the operator actually wrote.
 	_, err := LoadConfig(writeTempConfig(t, machineAndRouteHeader+`
 [[targets]]
 name = "server"
@@ -1229,7 +1159,6 @@ health_check = "tcp://other.local:22"
 }
 
 func TestLoadConfig_MachineWithoutName(t *testing.T) {
-	// No routes, so the only thing that can fail is the missing machine name.
 	cfg := `
 port = "8080"
 timeout = "1m"
@@ -1411,8 +1340,6 @@ preserve_host = true
 }
 
 func TestLoadConfig_PreserveHostOnTCPRouteIsRejected(t *testing.T) {
-	// A TCP route forwards raw bytes and never reads a Host header, so the
-	// setting could only mislead.
 	_, err := LoadConfig(writeTempConfig(t, machinesRoutesConfig+`
 [[routes]]
 machine = "nas"
@@ -1452,8 +1379,6 @@ broadcast_ip = "192.168.20.255"
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// The machine's broadcast_ip is the default; an interface on another subnet
-	// overrides it.
 	want := []WOLInterface{
 		{MacAddress: "AA:BB:CC:DD:EE:01", BroadcastIP: "192.168.1.255"},
 		{MacAddress: "AA:BB:CC:DD:EE:02", BroadcastIP: "192.168.20.255"},
@@ -1655,8 +1580,6 @@ func TestLoadConfig_InactivityThreshold(t *testing.T) {
 	}
 }
 
-// writeSelfSignedCert writes a throwaway cert/key pair for 127.0.0.1 and returns
-// their paths, so the TLS branch is exercised through LoadX509KeyPair as configured.
 func writeSelfSignedCert(t *testing.T) (certPath, keyPath string) {
 	t.Helper()
 
@@ -1746,7 +1669,6 @@ func TestServeHTTP_ServesTLSWhenCertificatesAreConfigured(t *testing.T) {
 		t.Error("expected the connection to be TLS")
 	}
 
-	// A cancelled context must shut the server down cleanly, not surface an error.
 	cancel()
 	select {
 	case err := <-served:
@@ -1775,11 +1697,6 @@ func TestServeHTTP_MissingCertificateIsReported(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// TCP routes
-// ---------------------------------------------------------------------------
-
-// startEchoBackend returns the address of a TCP server that echoes what it reads.
 func startEchoBackend(t *testing.T) string {
 	t.Helper()
 	backend, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1803,10 +1720,6 @@ func startEchoBackend(t *testing.T) string {
 	return backend.Addr().String()
 }
 
-// newTCPTestProxy wires a TCP route on the shared test machine and starts serving
-// it on an ephemeral port. Pass destination="" for an echo backend. It returns the
-// proxy and the address to dial. The route must be fully configured before serving
-// starts, so callers that need their own upstream pass it here.
 func newTCPTestProxy(t *testing.T, destination string) (*testProxy, *Route, string) {
 	t.Helper()
 	tp := newTestProxy(t, nil)
@@ -1842,8 +1755,6 @@ func newTCPTestProxy(t *testing.T, destination string) (*testProxy, *Route, stri
 }
 
 func TestTCPRoute_LiveMachineButUnreadyRoute_DoesNotDialUpstream(t *testing.T) {
-	// Liveness says the box is up (sshd answers); this route's service has not
-	// started yet. Dialing now would hand the client a closed connection.
 	var dialed int32
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1881,7 +1792,6 @@ func TestTCPRoute_LiveMachineButUnreadyRoute_DoesNotDialUpstream(t *testing.T) {
 	}
 	defer conn.Close()
 
-	// Drive the readiness poll past its timeout.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		tp.clock.Advance(tp.svc.config.Timeout + time.Second)
@@ -1897,9 +1807,6 @@ func TestTCPRoute_LiveMachineButUnreadyRoute_DoesNotDialUpstream(t *testing.T) {
 }
 
 func TestTCPRoute_ClientHalfCloseStillReceivesTheFullResponse(t *testing.T) {
-	// `ssh host 'cat bigfile' > out` and scp both half-close the client write side
-	// once the request is sent. Tearing the pair down when that direction ends would
-	// truncate the response still streaming back.
 	const payload = 256 * 1024
 
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1915,7 +1822,7 @@ func TestTCPRoute_ClientHalfCloseStillReceivesTheFullResponse(t *testing.T) {
 			}
 			go func() {
 				defer conn.Close()
-				io.Copy(io.Discard, conn) // drain until the client half-closes
+				io.Copy(io.Discard, conn)
 				time.Sleep(50 * time.Millisecond)
 				conn.Write(bytes.Repeat([]byte("y"), payload))
 			}()
@@ -2020,7 +1927,6 @@ func TestTCPRoute_WakesMachineBeforeForwarding(t *testing.T) {
 
 	tp.wol.waitForCalls(t, 1, 5*time.Second)
 
-	// Let the wake poll fire.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		tp.clock.Advance(tp.svc.config.PollInterval)
@@ -2039,8 +1945,6 @@ func TestTCPRoute_WakesMachineBeforeForwarding(t *testing.T) {
 }
 
 func TestCheckInactiveMachines_OpenConnectionBlocksShutdown(t *testing.T) {
-	// An SSH session is idle by nature: hours can pass with no bytes moving. Timing
-	// out on LastActivity alone would suspend the box under a logged-in user.
 	tp, _, proxyAddr := newTCPTestProxy(t, "")
 	tp.machine.Config.InactivityThreshold = 30 * time.Minute
 
@@ -2065,7 +1969,6 @@ func TestCheckInactiveMachines_OpenConnectionBlocksShutdown(t *testing.T) {
 		return tp.machine.openConnections() == 1
 	})
 
-	// Go quiet for well past the threshold while the connection stays open.
 	tp.clock.Advance(2 * time.Hour)
 	tp.svc.checkInactiveMachines()
 
@@ -2086,10 +1989,6 @@ func TestCheckInactiveMachines_OpenConnectionBlocksShutdown(t *testing.T) {
 }
 
 func TestCheckInactiveMachines_InactivityCountdownRestartsOnDisconnect(t *testing.T) {
-	// A long-lived TCP session — an ssh login left open past the inactivity threshold
-	// is the motivating case — must not carry a stale LastActivity from when it began.
-	// Without a refresh on release, the very next inactivity tick after logout would
-	// see (now - session start) > threshold and shut the machine down instantly.
 	tp, _, proxyAddr := newTCPTestProxy(t, "")
 	tp.machine.Config.InactivityThreshold = 30 * time.Minute
 
@@ -2112,20 +2011,17 @@ func TestCheckInactiveMachines_InactivityCountdownRestartsOnDisconnect(t *testin
 		return tp.machine.openConnections() == 1
 	})
 
-	// Hold the session open well past the threshold, then disconnect.
 	tp.clock.Advance(2 * time.Hour)
 	conn.Close()
 	waitFor(t, 5*time.Second, "the closed connection to be released", func() bool {
 		return tp.machine.openConnections() == 0
 	})
 
-	// Immediately after logout the box must stay up: the countdown just restarted.
 	tp.svc.checkInactiveMachines()
 	if got := tp.ssh.calls(); got != 0 {
 		t.Errorf("machine was shut down %d time(s) right after disconnect; countdown must restart on release", got)
 	}
 
-	// Stay quiet past the threshold: now the shutdown should fire.
 	tp.clock.Advance(31 * time.Minute)
 	tp.svc.checkInactiveMachines()
 	if got := tp.ssh.calls(); got != 1 {
@@ -2134,9 +2030,6 @@ func TestCheckInactiveMachines_InactivityCountdownRestartsOnDisconnect(t *testin
 }
 
 func TestCheckInactiveMachines_InFlightHTTPRequestBlocksShutdown(t *testing.T) {
-	// A slow upload can outlast the inactivity threshold. LastActivity is stamped when
-	// the request starts, so without holding the connection the box would suspend
-	// mid-transfer.
 	release := make(chan struct{})
 	tp := newTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		<-release
@@ -2177,10 +2070,6 @@ func TestCheckInactiveMachines_InFlightHTTPRequestBlocksShutdown(t *testing.T) {
 }
 
 func TestCheckInactiveMachines_HTTPInactivityCountdownRestartsOnRequestEnd(t *testing.T) {
-	// Same shape as the TCP disconnect test, on the HTTP path. A slow upload or
-	// long download that outlasts the inactivity threshold must not trigger a
-	// shutdown the moment the response finishes: the countdown restarts at the
-	// end of the request, not at its start.
 	release := make(chan struct{})
 	tp := newTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		<-release
@@ -2206,7 +2095,6 @@ func TestCheckInactiveMachines_HTTPInactivityCountdownRestartsOnRequestEnd(t *te
 		return tp.machine.openConnections() == 1
 	})
 
-	// Hold the request open well past the threshold, then finish it.
 	tp.clock.Advance(2 * time.Hour)
 	close(release)
 	<-done
@@ -2214,13 +2102,11 @@ func TestCheckInactiveMachines_HTTPInactivityCountdownRestartsOnRequestEnd(t *te
 		return tp.machine.openConnections() == 0
 	})
 
-	// Immediately after the response the box must stay up: the countdown restarted.
 	tp.svc.checkInactiveMachines()
 	if got := tp.ssh.calls(); got != 0 {
 		t.Errorf("machine was shut down %d time(s) right after the request finished; countdown must restart on release", got)
 	}
 
-	// Stay quiet past the threshold: now the shutdown should fire.
 	tp.clock.Advance(31 * time.Minute)
 	tp.svc.checkInactiveMachines()
 	if got := tp.ssh.calls(); got != 1 {
@@ -2229,11 +2115,6 @@ func TestCheckInactiveMachines_HTTPInactivityCountdownRestartsOnRequestEnd(t *te
 }
 
 func TestServeHTTP_WaitsForInFlightRequestsBeforeReturning(t *testing.T) {
-	// server.Shutdown() closes the listener first, which unblocks server.Serve() with
-	// http.ErrServerClosed while Shutdown is still draining active handlers. If
-	// serveHTTP returns on that signal, Start returns, main logs a clean shutdown and
-	// exits — killing every in-flight response mid-write. The docstring on serveHTTP
-	// promises the opposite; this test pins it.
 	tp := newTestProxy(t, nil)
 
 	release := make(chan struct{})
@@ -2260,7 +2141,6 @@ func TestServeHTTP_WaitsForInFlightRequestsBeforeReturning(t *testing.T) {
 	served := make(chan error, 1)
 	go func() { served <- tp.svc.serveHTTP(ctx, server, listener) }()
 
-	// Fire the in-flight request against the real listener.
 	responded := make(chan *http.Response, 1)
 	reqErr := make(chan error, 1)
 	go func() {
@@ -2278,17 +2158,14 @@ func TestServeHTTP_WaitsForInFlightRequestsBeforeReturning(t *testing.T) {
 		t.Fatal("handler never received the request")
 	}
 
-	// Ask the server to shut down while the handler is still blocked.
 	cancel()
 
-	// serveHTTP must not return while a handler is still running.
 	select {
 	case err := <-served:
 		t.Fatalf("serveHTTP returned before the in-flight request drained: err=%v", err)
 	case <-time.After(200 * time.Millisecond):
 	}
 
-	// Release the handler; the response must reach the client.
 	close(release)
 
 	select {
@@ -2314,9 +2191,8 @@ func TestServeHTTP_WaitsForInFlightRequestsBeforeReturning(t *testing.T) {
 	}
 }
 
-// freePort reserves an ephemeral port and releases it, so a server can bind it by
-// number. Inherently racy, but the window is tiny and it is the only way to know a
-// port before Start binds it.
+// why: reserving a port and releasing it is racy, but nothing else gives a
+// port number before Start binds it.
 func freePort(t *testing.T) int {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -2329,11 +2205,6 @@ func freePort(t *testing.T) int {
 }
 
 func TestStart_WaitsForHTTPDrainWhenTCPRoutesAreConfigured(t *testing.T) {
-	// Start returns the first value sent on errs. A TCP route's serve goroutine
-	// returns nil within microseconds of cancellation — long before serveHTTP has
-	// finished draining — so whenever any TCP route exists that nil is what Start
-	// returns, main logs a clean shutdown and exits mid-response. The drain added to
-	// serveHTTP is correct on its own and completely bypassed here.
 	release := make(chan struct{})
 	handlerStarted := make(chan struct{})
 	var releaseOnce sync.Once
@@ -2345,9 +2216,8 @@ func TestStart_WaitsForHTTPDrainWhenTCPRoutesAreConfigured(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("drained"))
 	}))
-	// Registered after newTestProxy so it runs before that helper's backend.Close,
-	// which would otherwise block forever on a still-parked handler when this test
-	// fails early.
+	// why: registered after newTestProxy so it runs before that helper's
+	// backend.Close, which blocks forever on a parked handler.
 	t.Cleanup(releaseHandler)
 
 	tp.machine.mu.Lock()
@@ -2375,7 +2245,6 @@ func TestStart_WaitsForHTTPDrainWhenTCPRoutesAreConfigured(t *testing.T) {
 	started := make(chan error, 1)
 	go func() { started <- tp.svc.Start(ctx) }()
 
-	// Wait for the HTTP listener to come up, then send a request that blocks.
 	waitFor(t, 5*time.Second, "the HTTP listener to accept", func() bool {
 		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", httpPort))
 		if err != nil {
@@ -2408,8 +2277,6 @@ func TestStart_WaitsForHTTPDrainWhenTCPRoutesAreConfigured(t *testing.T) {
 
 	cancel()
 
-	// Start must not return while an HTTP handler is still running, however fast the
-	// TCP route's goroutine unwinds.
 	select {
 	case err := <-started:
 		t.Fatalf("Start returned before the in-flight request drained: err=%v", err)
@@ -2440,7 +2307,6 @@ func TestStart_WaitsForHTTPDrainWhenTCPRoutesAreConfigured(t *testing.T) {
 }
 
 func TestStart_CancelledContextShutsDownWithoutError(t *testing.T) {
-	// main() treats a non-nil return as fatal, so a clean shutdown must return nil.
 	tp := newTestProxy(t, nil)
 
 	free, err := net.Listen("tcp", "127.0.0.1:0")
@@ -2466,7 +2332,6 @@ func TestStart_CancelledContextShutsDownWithoutError(t *testing.T) {
 	result := make(chan error, 1)
 	go func() { result <- tp.svc.Start(ctx) }()
 
-	// Give the listeners a moment to come up, then ask for shutdown.
 	time.Sleep(200 * time.Millisecond)
 	cancel()
 
@@ -2479,7 +2344,6 @@ func TestStart_CancelledContextShutsDownWithoutError(t *testing.T) {
 		t.Fatal("Start did not return after the context was cancelled")
 	}
 
-	// The TCP port must be released, or a restart would fail to bind.
 	reclaimed, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		t.Errorf("TCP route port %d was not released on shutdown: %v", port, err)
@@ -2526,10 +2390,6 @@ func TestStart_ReportsWhichTCPPortCouldNotBeBound(t *testing.T) {
 		t.Fatal("Start did not report the unbindable TCP port; it kept running instead")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Legacy config migration
-// ---------------------------------------------------------------------------
 
 func TestMigrateLegacyTargets_CarriesMachineAndRouteFields(t *testing.T) {
 	targets := []Target{{
@@ -2588,9 +2448,6 @@ func TestMigrateLegacyTargets_CarriesMachineAndRouteFields(t *testing.T) {
 }
 
 func TestMigrateLegacyTargets_HealthEndpointGatesBothLivenessAndReadiness(t *testing.T) {
-	// A legacy health_endpoint did double duty: it decided whether the box was up
-	// and whether the proxy could forward. Migration must preserve both, or a
-	// migrated config starts forwarding to a service that has not finished booting.
 	machines, routes := migrateLegacyTargets([]Target{{
 		Name:           "server",
 		Hostname:       "server.local",
@@ -2623,7 +2480,6 @@ func TestMigrateConfigFile_WritesAdoptableSidecar(t *testing.T) {
 	if strings.Contains(string(written), "[[targets]]") {
 		t.Errorf("sidecar should not carry the legacy format, got:\n%s", written)
 	}
-	// An adoptable config carries only keys the operator actually set.
 	for _, unset := range []string{"= 0", `= ""`, "listen_port"} {
 		if strings.Contains(string(written), unset) {
 			t.Errorf("sidecar should omit unset keys but contains %q:\n%s", unset, written)
@@ -2633,7 +2489,6 @@ func TestMigrateConfigFile_WritesAdoptableSidecar(t *testing.T) {
 		t.Errorf("operator should be told where the migrated config went, got: %s", logger.all())
 	}
 
-	// The whole point: the sidecar loads to the same model as the legacy original.
 	fromLegacy, err := LoadConfig(path, RealClock{})
 	if err != nil {
 		t.Fatalf("legacy config failed to load: %v", err)
@@ -2684,8 +2539,7 @@ func TestMigrateConfigFile_UnwritableDirectoryLogsTheConfigInstead(t *testing.T)
 	}
 	t.Cleanup(func() { os.Chmod(dir, 0o700) })
 
-	// A root process ignores the directory mode, so there would be nothing to fall
-	// back from.
+	// why: a root process ignores the directory mode, so there is nothing to fall back from.
 	if probe := filepath.Join(dir, ".probe"); os.WriteFile(probe, []byte("x"), 0o600) == nil {
 		os.Remove(probe)
 		t.Skip("this user can write to a read-only directory; the fallback path is unreachable here")
@@ -2707,7 +2561,7 @@ func TestWarnUnreadableSSHKeys_WarnsWhenTheKeyCannotBeRead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A root process ignores the file mode, so there would be nothing to warn about.
+	// why: a root process ignores the file mode, so there is nothing to warn about.
 	if _, err := os.ReadFile(key); err == nil {
 		t.Skip("this user can read a 0000 file; the warning is unreachable here")
 	}
@@ -2770,8 +2624,8 @@ func TestWarnUnreadableSSHKeys_DoesNotBlockOnFIFO(t *testing.T) {
 			t.Errorf("a FIFO should be reported, got: %s", logger.all())
 		}
 	case <-time.After(time.Second):
-		// Release a blocked open before failing, so the regression does not
-		// leave a goroutine behind or hang the rest of the suite.
+		// why: releases a blocked open before failing, so a regression leaves no
+		// goroutine behind and does not hang the suite.
 		file, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -2814,10 +2668,6 @@ func sshKeyConfig(keyPath string) *ProxyConfig {
 		"nas": {Name: "nas", Config: &MachineConfig{SSHKeyPath: keyPath}},
 	}}
 }
-
-// ---------------------------------------------------------------------------
-// HTTPHealthChecker tests
-// ---------------------------------------------------------------------------
 
 func TestEndpointHealthChecker_Check_Healthy(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2869,10 +2719,6 @@ func TestEndpointHealthChecker_Check_ConnectionRefused(t *testing.T) {
 		t.Error("expected Check to return false for refused connection")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Goroutine-driven unit tests (ManualClock + BlockUntil)
-// ---------------------------------------------------------------------------
 
 func TestHealthChecker_Check_TCPScheme(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -2942,7 +2788,7 @@ func TestWaitForWake_ContextCancel(t *testing.T) {
 	tp := newTestProxy(t, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // already cancelled
+	cancel()
 
 	err := tp.svc.waitForWake(ctx, tp.machine)
 	if err == nil {
@@ -3020,7 +2866,6 @@ func TestWaitForWake_Timeout(t *testing.T) {
 	}
 }
 
-// giveSecondInterface adds a Wi-Fi interface on another subnet to the test machine.
 func giveSecondInterface(tp *testProxy) {
 	tp.machine.Config.Interfaces = append(tp.machine.Config.Interfaces,
 		WOLInterface{MacAddress: "AA:BB:CC:DD:EE:02", BroadcastIP: "192.168.20.255"})
@@ -3044,7 +2889,6 @@ func TestSendWOL_ReachesEveryInterface(t *testing.T) {
 }
 
 func TestSendWOL_OneFailingInterfaceDoesNotStopTheOthers(t *testing.T) {
-	// The wired interface is unreachable; the Wi-Fi one may still wake the box.
 	tp := newTestProxy(t, nil)
 	giveSecondInterface(tp)
 	tp.wol.errFor = map[string]error{"AA:BB:CC:DD:EE:FF": fmt.Errorf("network is unreachable")}
@@ -3057,7 +2901,6 @@ func TestSendWOL_OneFailingInterfaceDoesNotStopTheOthers(t *testing.T) {
 	}
 }
 
-// unreachableInterfaceReports counts the log lines about the failing interface.
 func unreachableInterfaceReports(logger *recordingLogger) int {
 	return strings.Count(logger.all(), "AA:BB:CC:DD:EE:FF")
 }
@@ -3170,7 +3013,6 @@ func TestWaitForWake_RetransmitsToEveryInterface(t *testing.T) {
 		t.Errorf("one retransmission should reach both interfaces, got %+v", calls)
 	}
 
-	// Let it timeout so the goroutine exits cleanly.
 	tp.clock.Advance(tp.svc.config.Timeout + time.Millisecond)
 	<-result
 }
@@ -3227,11 +3069,6 @@ func TestStartInactivityMonitor_TriggersShutdown(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// E2E tests — httptest.NewServer wrapping handleRequest
-// ---------------------------------------------------------------------------
-
-// doRequest sends a GET to the proxy with the configured test hostname.
 func doRequest(t *testing.T, proxyURL string) *http.Response {
 	t.Helper()
 	req, err := http.NewRequest("GET", proxyURL, nil)
@@ -3246,9 +3083,6 @@ func doRequest(t *testing.T, proxyURL string) *http.Response {
 	return resp
 }
 
-// scriptedListener returns a canned sequence of Accept errors, then parks until it
-// is closed. It stands in for a kernel that is transiently refusing to hand over
-// connections — out of file descriptors, or a client that reset during the handshake.
 type scriptedListener struct {
 	mu     sync.Mutex
 	calls  int
@@ -3290,15 +3124,11 @@ func (l *scriptedListener) acceptCalls() int {
 }
 
 func TestServeTCPRoute_RetriesTransientAcceptErrors(t *testing.T) {
-	// Any Accept error used to end serveTCPRoute, which propagates through errs to
-	// Start and then to log.Fatalf in main. A transient ECONNABORTED — a client that
-	// resets during the handshake — would therefore take the whole proxy down,
-	// including every HTTP route. net/http's own Serve retries these with backoff.
 	listener := newScriptedListener(syscall.ECONNABORTED, syscall.ECONNABORTED, syscall.EMFILE)
 	t.Cleanup(func() { listener.Close() })
 
 	tp := newTestProxy(t, nil)
-	tp.svc.clock = RealClock{} // the retry backoff sleeps; keep it real and tiny
+	tp.svc.clock = RealClock{}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -3306,7 +3136,6 @@ func TestServeTCPRoute_RetriesTransientAcceptErrors(t *testing.T) {
 	result := make(chan error, 1)
 	go func() { result <- tp.svc.serveTCPRoute(ctx, listener, tp.route) }()
 
-	// It must ride out every scripted error and still be accepting afterwards.
 	waitFor(t, 5*time.Second, "the listener to be retried past its scripted errors", func() bool {
 		return listener.acceptCalls() > len(listener.errs)
 	})
@@ -3331,8 +3160,6 @@ func TestServeTCPRoute_RetriesTransientAcceptErrors(t *testing.T) {
 }
 
 func TestServeTCPRoute_GivesUpOnPermanentAcceptErrors(t *testing.T) {
-	// Retrying must not swallow a genuinely broken listener: that error still has to
-	// reach Start so the operator sees it instead of a silent hot loop.
 	listener := newScriptedListener(errors.New("listener is broken beyond repair"))
 	t.Cleanup(func() { listener.Close() })
 
@@ -3359,15 +3186,6 @@ func TestServeTCPRoute_GivesUpOnPermanentAcceptErrors(t *testing.T) {
 }
 
 func TestCheckTCP_CapsTheDialItself(t *testing.T) {
-	// The HTTP checks are capped by http.Client.Timeout, but a tcp:// check is bounded
-	// only by whatever context reaches it — and waitForWake and markReadyIfHealthy
-	// both pass the caller's context straight through with no deadline. Against a host
-	// that drops SYNs rather than refusing them, one dial then blocks for the kernel's
-	// full SYN-retry schedule (~130s on Linux), which is far longer than any configured
-	// timeout and stalls the wake loop that is supposed to be retransmitting WOL.
-	//
-	// This asserts the cap is configured rather than timing a real blackhole: a
-	// reliably-dropping address is not something a test can conjure portably.
 	h := NewEndpointHealthChecker(noopLogger{}, RealClock{})
 
 	if h.dialer.Timeout == 0 {
@@ -3384,9 +3202,6 @@ func TestCheckTCP_CapsTheDialItself(t *testing.T) {
 }
 
 func TestHandleRequest_WakeLogNamesTheRoute(t *testing.T) {
-	// The TCP path logs "waking for :2222", but the HTTP path logged a bare
-	// "attempting to wake". With several HTTP routes on one machine, the logs could
-	// not say which hostname pulled the box out of suspend.
 	logger := &recordingLogger{}
 	tp := newTestProxy(t, nil)
 	tp.svc.logger = logger
@@ -3409,8 +3224,6 @@ func TestHandleRequest_WakeLogNamesTheRoute(t *testing.T) {
 		close(done)
 	}()
 
-	// The wake itself never completes here; only the line it logs on the way in
-	// matters. Cancelling the request context unwinds the goroutine afterwards.
 	waitFor(t, 5*time.Second, "the wake log line to name the route", func() bool {
 		return strings.Contains(logger.all(), "waking for "+testHostname)
 	})
@@ -3419,9 +3232,6 @@ func TestHandleRequest_WakeLogNamesTheRoute(t *testing.T) {
 	<-done
 }
 
-// servesOneRequest drives handleRequest against a live, ready machine and returns
-// everything that was logged. The backend is dead, so the request 502s — the log
-// lines under test are written before any of that.
 func servesOneRequest(t *testing.T, prepare func(*http.Request)) string {
 	t.Helper()
 	logger := &recordingLogger{}
@@ -3442,9 +3252,6 @@ func servesOneRequest(t *testing.T, prepare func(*http.Request)) string {
 }
 
 func TestHandleRequest_LogsTheConnectingAddress(t *testing.T) {
-	// "Which route woke the box" is only half the question; the other half is who
-	// asked. Without the peer address the logs cannot tell a phone doing background
-	// sync from a monitor polling a health endpoint.
 	logged := servesOneRequest(t, func(r *http.Request) {
 		r.RemoteAddr = "10.0.0.42:51234"
 	})
@@ -3455,9 +3262,6 @@ func TestHandleRequest_LogsTheConnectingAddress(t *testing.T) {
 }
 
 func TestHandleRequest_LogsForwardedForAlongsideThePeer(t *testing.T) {
-	// Behind a reverse proxy, RemoteAddr is that proxy and the original client is
-	// only in X-Forwarded-For. Report both: the peer is what actually connected,
-	// the header is a claim by whatever wrote it.
 	logged := servesOneRequest(t, func(r *http.Request) {
 		r.RemoteAddr = "10.0.0.1:443"
 		r.Header.Set("X-Forwarded-For", "203.0.113.7")
@@ -3505,8 +3309,6 @@ func TestHandleRequest_HealthyTarget(t *testing.T) {
 	}
 }
 
-// hostSeenByBackend sends one request for testHostname through the proxy and
-// returns the Host header the backend received.
 func hostSeenByBackend(t *testing.T, preserveHost bool) (seen, destination string) {
 	t.Helper()
 	hosts := make(chan string, 1)
@@ -3542,8 +3344,6 @@ func TestHandleRequest_PreserveHostForwardsTheClientsHost(t *testing.T) {
 	}
 }
 
-// readinessHostsSent sends one request to a route that is not yet ready and
-// returns the Host each readiness check was asked to send.
 func readinessHostsSent(t *testing.T, preserveHost bool) []string {
 	t.Helper()
 	tp := newTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
@@ -3575,8 +3375,6 @@ func TestHandleRequest_ReadinessCheckUsesItsURLsHostByDefault(t *testing.T) {
 }
 
 func TestHandleRequest_PreserveHostReadinessCheckSendsTheRouteHostname(t *testing.T) {
-	// The proxy behind doormouse picks the backend by Host, so a readiness check
-	// without it would test whatever its default site is.
 	hosts := readinessHostsSent(t, true)
 	if len(hosts) != 1 || hosts[0] != testHostname {
 		t.Errorf("readiness checks sent hosts %q, want one check as %q", hosts, testHostname)
@@ -3584,10 +3382,6 @@ func TestHandleRequest_PreserveHostReadinessCheckSendsTheRouteHostname(t *testin
 }
 
 func TestHandleRequest_ExpiredReadinessCache_ServesWithoutWaitingForAPollTick(t *testing.T) {
-	// Background checks refresh readiness every health_check_interval but the cache
-	// only lasts health_cache_duration, so there is a window where readiness is stale
-	// on a route that is perfectly fine. Requests in that window must not pay a full
-	// poll interval of latency.
 	tp := newTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -3632,7 +3426,6 @@ func TestHandleRequest_LiveMachineButUnreadyRoute_WaitsInsteadOfForwarding(t *te
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	// The box is up, but the service behind this route has not finished starting.
 	tp.machine.mu.Lock()
 	tp.machine.IsHealthy = true
 	tp.machine.LastCheck = tp.clock.Now()
@@ -3655,8 +3448,6 @@ func TestHandleRequest_LiveMachineButUnreadyRoute_WaitsInsteadOfForwarding(t *te
 		close(done)
 	}()
 
-	// Drive the clock forward until the handler returns, so a missing readiness gate
-	// fails the assertions below instead of deadlocking the test.
 	go func() {
 		for {
 			select {
@@ -3779,7 +3570,7 @@ func TestHandleRequest_ExpiredCache_WakesSuccessfully(t *testing.T) {
 	}))
 	tp.machine.mu.Lock()
 	tp.machine.IsHealthy = true
-	tp.machine.LastCheck = tp.clock.Now().Add(-15 * time.Second) // stale cache
+	tp.machine.LastCheck = tp.clock.Now().Add(-15 * time.Second)
 	tp.machine.mu.Unlock()
 	tp.health.setResult(true)
 
@@ -3807,7 +3598,6 @@ func TestHandleRequest_ExpiredCache_WakesSuccessfully(t *testing.T) {
 }
 
 func TestHandleRequest_BackendError(t *testing.T) {
-	// Create backend, close it immediately so any proxy connection fails.
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	backendURL := backend.URL
 	backend.Close()
@@ -3830,13 +3620,6 @@ func TestHandleRequest_BackendError(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// E2E scenario tests — two complete flows that document the app's purpose.
-// ---------------------------------------------------------------------------
-
-// TestE2E_ProxyToHealthyTarget verifies the golden path: a request arrives for
-// a healthy, cached target and is proxied transparently to the backend. The
-// response body, status, and LastActivity update are all checked.
 func TestE2E_ProxyToHealthyTarget(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/data" {
@@ -3877,7 +3660,6 @@ func TestE2E_ProxyToHealthyTarget(t *testing.T) {
 		t.Errorf("body = %q, want %q", body, "backend response")
 	}
 
-	// LastActivity must be updated after a proxied request.
 	before := tp.clock.Now().Add(-time.Hour)
 	tp.machine.mu.RLock()
 	activity := tp.machine.LastActivity
@@ -3887,9 +3669,6 @@ func TestE2E_ProxyToHealthyTarget(t *testing.T) {
 	}
 }
 
-// TestE2E_WakeOnDemandAndProxy verifies the signature feature: a request
-// arrives for a target that is down; the proxy sends WOL magic packets and
-// polls until the target comes up, then proxies the original request.
 func TestE2E_WakeOnDemandAndProxy(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
@@ -3922,7 +3701,6 @@ func TestE2E_WakeOnDemandAndProxy(t *testing.T) {
 	// Wait for waitForWake to register its tickers/timer before advancing time.
 	tp.clock.BlockUntil(3)
 
-	// WOL packet must be sent with the configured MAC and broadcast address.
 	tp.clock.Advance(500 * time.Millisecond)
 	tp.wol.waitForCalls(t, 1, 5*time.Second)
 
@@ -3954,11 +3732,6 @@ func TestE2E_WakeOnDemandAndProxy(t *testing.T) {
 		t.Fatal("timed out waiting for wake-and-proxy to complete")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Boundary tests — kill CONDITIONALS_BOUNDARY mutants on >= 300 checks,
-// method-default logic, and inactivity/cache duration thresholds.
-// ---------------------------------------------------------------------------
 
 func TestEndpointHealthChecker_Check_Status300(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -4015,7 +3788,7 @@ func TestCheckInactiveTargets_ExactThreshold_NoShutdown(t *testing.T) {
 	tp.machine.Config.InactivityThreshold = threshold
 	tp.machine.mu.Lock()
 	tp.machine.IsHealthy = true
-	tp.machine.LastActivity = tp.clock.Now().Add(-threshold) // exactly at threshold, not over
+	tp.machine.LastActivity = tp.clock.Now().Add(-threshold)
 	tp.machine.mu.Unlock()
 	tp.svc.checkInactiveMachines()
 	select {
@@ -4028,7 +3801,7 @@ func TestCheckInactiveTargets_ExactThreshold_NoShutdown(t *testing.T) {
 func TestHealthCacheStatus_ExactBoundary_Cached(t *testing.T) {
 	tp := newTestProxy(t, nil)
 	tp.machine.IsHealthy = true
-	tp.machine.LastCheck = tp.clock.Now().Add(-tp.svc.config.HealthCacheDuration) // age == duration exactly
+	tp.machine.LastCheck = tp.clock.Now().Add(-tp.svc.config.HealthCacheDuration)
 	cached, reason := tp.svc.healthCacheStatus(tp.machine)
 	if !cached {
 		t.Errorf("expected cache still valid when age == HealthCacheDuration (> not >=), reason: %s", reason)
@@ -4273,7 +4046,6 @@ func TestBackgroundChecks_PreserveHostRouteIsCheckedAsItsHostname(t *testing.T) 
 	machineUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
 	defer machineUp.Close()
 
-	// Stands in for a reverse proxy that only knows the route by name.
 	frontProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != testHostname {
 			w.WriteHeader(http.StatusNotFound)
