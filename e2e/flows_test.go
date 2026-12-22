@@ -63,7 +63,7 @@ func connectRawTCP(t *testing.T, _ machine, proxy tc.Container) func() {
 
 func openHTTPStream(t *testing.T, m machine, proxy tc.Container) func() {
 	t.Helper()
-	response := getWithoutTimeLimit(t, proxy, "/stream", nil)
+	response := openLongResponse(t, proxy, longRequest{path: "/stream"})
 	body := bufio.NewReader(response.Body)
 	expectLine(t, body, "first\n")
 	return func() {
@@ -75,9 +75,9 @@ func openHTTPStream(t *testing.T, m machine, proxy tc.Container) func() {
 
 func upgradeHTTPConnection(t *testing.T, _ machine, proxy tc.Container) func() {
 	t.Helper()
-	response := getWithoutTimeLimit(t, proxy, "/upgrade", http.Header{
+	response := openLongResponse(t, proxy, longRequest{path: "/upgrade", header: http.Header{
 		"Connection": {"Upgrade"}, "Upgrade": {"e2e-echo"},
-	})
+	}})
 	conn, writable := response.Body.(io.ReadWriteCloser)
 	if response.StatusCode != http.StatusSwitchingProtocols || !writable {
 		t.Fatalf("upgrade through the proxy: status %d, writable %t", response.StatusCode, writable)
@@ -96,16 +96,21 @@ func upgradeHTTPConnection(t *testing.T, _ machine, proxy tc.Container) func() {
 	}
 }
 
-func getWithoutTimeLimit(t *testing.T, proxy tc.Container, path string, header http.Header) *http.Response {
+type longRequest struct {
+	path   string
+	header http.Header
+}
+
+func openLongResponse(t *testing.T, proxy tc.Container, long longRequest) *http.Response {
 	t.Helper()
 	url, err := proxy.PortEndpoint(context.Background(), "443/tcp", "http")
 	must(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url+path, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url+long.path, nil)
 	must(t, err)
 	request.Host = "service.test"
-	for name, values := range header {
+	for name, values := range long.header {
 		request.Header[name] = values
 	}
 	response, err := httpClient.Transport.RoundTrip(request)
@@ -194,26 +199,32 @@ preserve_host = true
 `, 1000, 1000)
 	proxy := s.proxy(t, m)
 
-	expectResponse(t, proxy, "slow.test", "/ready", http.StatusOK, "")
-	expectResponse(t, proxy, "service.test", "/host", http.StatusOK, "backend:18081")
-	expectResponse(t, proxy, "keep.test", "/host", http.StatusOK, "keep.test")
-	expectResponse(t, proxy, "unknown.test", "/host", http.StatusNotFound, "No route configured for this hostname\n")
+	expectResponse(t, proxy, expected{host: "slow.test", path: "/ready", status: http.StatusOK, body: ""})
+	expectResponse(t, proxy, expected{host: "service.test", path: "/host", status: http.StatusOK, body: "backend:18081"})
+	expectResponse(t, proxy, expected{host: "keep.test", path: "/host", status: http.StatusOK, body: "keep.test"})
+	expectResponse(t, proxy, expected{host: "unknown.test", path: "/host", status: http.StatusNotFound, body: "No route configured for this hostname\n"})
 }
 
-func expectResponse(t *testing.T, proxy tc.Container, host, path string, status int, want string) {
+type expected struct {
+	host, path string
+	status     int
+	body       string
+}
+
+func expectResponse(t *testing.T, proxy tc.Container, want expected) {
 	t.Helper()
 	url, err := proxy.PortEndpoint(context.Background(), "443/tcp", "http")
 	must(t, err)
-	request, err := http.NewRequest(http.MethodGet, url+path, nil)
+	request, err := http.NewRequest(http.MethodGet, url+want.path, nil)
 	must(t, err)
-	request.Host = host
+	request.Host = want.host
 	response, err := httpClient.Do(request)
 	must(t, err)
 	defer response.Body.Close()
 	body, err := io.ReadAll(response.Body)
 	must(t, err)
-	if response.StatusCode != status || string(body) != want {
-		t.Fatalf("%s%s: got %d %q, want %d %q", host, path, response.StatusCode, body, status, want)
+	if response.StatusCode != want.status || string(body) != want.body {
+		t.Fatalf("got %d %q, want %+v", response.StatusCode, body, want)
 	}
 }
 
@@ -222,7 +233,7 @@ func (s suite) machineThatNeverWakesFailsTheClient(t *testing.T) {
 	m := s.machine(t, strings.Replace(flowConfig, wakingInterfaceMAC, deadInterfaceMAC, 1), 1000, 1000)
 	proxy := s.proxy(t, m)
 
-	expectResponse(t, proxy, "service.test", "/host", http.StatusServiceUnavailable, "Service temporarily unavailable\n")
+	expectResponse(t, proxy, expected{host: "service.test", path: "/host", status: http.StatusServiceUnavailable, body: "Service temporarily unavailable\n"})
 	if sent := m.state(t).Packets[deadInterfaceMAC+"@"+m.backendIP(t, "backend")]; sent < 2 {
 		t.Fatalf("magic packets must be repeated while waiting, got %d", sent)
 	}

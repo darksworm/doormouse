@@ -24,11 +24,6 @@ var (
 	releaseOnce                    sync.Once
 )
 
-func suspend() {
-	awake.Store(false)
-	shutdowns.Add(1)
-}
-
 func wake() {
 	wakes.Add(1)
 	if !awake.Swap(true) {
@@ -36,23 +31,11 @@ func wake() {
 	}
 }
 
-func serviceIsReady() bool {
-	return awake.Load() && time.Since(time.Unix(0, wokenAt.Load())) >= readyDelay
-}
-
 func handleFlows() {
 	http.HandleFunc("/release", func(http.ResponseWriter, *http.Request) {
 		releaseOnce.Do(func() { close(released) })
 	})
-	http.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "first\n")
-		_ = http.NewResponseController(w).Flush()
-		select {
-		case <-released:
-			_, _ = io.WriteString(w, "last\n")
-		case <-r.Context().Done():
-		}
-	})
+	http.HandleFunc("/stream", streamUntilReleased)
 	http.HandleFunc("/upgrade", echoAfterUpgrade)
 	http.HandleFunc("/host", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, r.Host)
@@ -62,14 +45,35 @@ func handleFlows() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 	})
-	http.HandleFunc("/shutdown", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPut {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		suspend()
-		w.WriteHeader(http.StatusAccepted)
-	})
+	http.HandleFunc("/shutdown", suspendOnPut)
+}
+
+func streamUntilReleased(w http.ResponseWriter, r *http.Request) {
+	_, _ = io.WriteString(w, "first\n")
+	_ = http.NewResponseController(w).Flush()
+	select {
+	case <-released:
+		_, _ = io.WriteString(w, "last\n")
+	case <-r.Context().Done():
+	}
+}
+
+func serviceIsReady() bool {
+	return awake.Load() && time.Since(time.Unix(0, wokenAt.Load())) >= readyDelay
+}
+
+func suspendOnPut(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPut {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	suspend()
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func suspend() {
+	awake.Store(false)
+	shutdowns.Add(1)
 }
 
 func echoAfterUpgrade(w http.ResponseWriter, r *http.Request) {
