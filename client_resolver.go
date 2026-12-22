@@ -52,7 +52,7 @@ func clientIP(remoteAddr string) string {
 type clientResolver struct {
 	enabled    bool
 	successTTL time.Duration // how long a successful lookup is trusted
-	negTTL     time.Duration // how long a failed lookup is remembered
+	failureTTL time.Duration // how long a failed lookup is remembered
 	timeout    time.Duration // max wait for a single lookup
 	resolver   *net.Resolver // resolver used for the PTR lookups
 	lookupFn   func(ip string, timeout time.Duration) (string, error)
@@ -95,7 +95,7 @@ func newClientResolver(enabled bool) *clientResolver {
 	r := &clientResolver{
 		enabled:    enabled,
 		successTTL: 30 * time.Minute,
-		negTTL:     2 * time.Minute,
+		failureTTL: 2 * time.Minute,
 		timeout:    time.Second,
 		resolver:   net.DefaultResolver,
 		maxEntries: maxClientHostCacheEntries,
@@ -193,7 +193,7 @@ func (r *clientResolver) cached(ip string) (string, bool) {
 // while still not being probed on every request.
 func (r *clientResolver) entryTTL(entry clientHostEntry) time.Duration {
 	if entry.hostname == "" {
-		return r.negTTL
+		return r.failureTTL
 	}
 	return r.successTTL
 }

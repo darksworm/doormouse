@@ -64,7 +64,7 @@ func TestClientResolverCachesNegativeResult(t *testing.T) {
 func TestClientResolverNegativeTTLExpiry(t *testing.T) {
 	calls := 0
 	r := newClientResolver(true)
-	r.negTTL = 15 * time.Millisecond
+	r.failureTTL = 15 * time.Millisecond
 	r.lookupFn = func(ip string, _ time.Duration) (string, error) {
 		calls++
 		return "", errors.New("no PTR record")
