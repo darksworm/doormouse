@@ -231,7 +231,9 @@ func expectResponse(t *testing.T, proxy tc.Container, want expected) {
 
 func (s suite) machineThatNeverWakesFailsTheClient(t *testing.T) {
 	t.Parallel()
-	m := s.machine(t, strings.Replace(flowConfig, wakingInterfaceMAC, deadInterfaceMAC, 1), 1000, 1000)
+	alwaysReadyRoutes := strings.ReplaceAll(flowRoutes, "http://backend:18080/health", "tcp://backend:18080")
+	machineWithDeadInterface := strings.Replace(machineFields, wakingInterfaceMAC, deadInterfaceMAC, 1)
+	m := s.machine(t, configHeader+"[[machines]]\n"+machineWithDeadInterface+healthCheckAndThreshold+alwaysReadyRoutes, 1000, 1000)
 	proxy := s.proxy(t, m)
 
 	expectResponse(t, proxy, expected{host: "service.test", path: "/host", status: http.StatusServiceUnavailable, body: "Service temporarily unavailable\n"})

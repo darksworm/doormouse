@@ -30,7 +30,7 @@ These scenarios are covered:
 | Legacy cycle | Wake and suspend with a legacy config, then with its migrated copy | A migrated copy that does not behave like the original |
 | HTTP shutdown | `PUT` that answers 409, configured as the expected status | Wrong method or status handling, no suspend |
 | Route choice | Unknown host, `preserve_host` on and off, a route that is ready later than its machine | Wrong route or `Host` header, forwarding before the route is ready |
-| Failed wake | A machine that never wakes | A client left hanging, magic packets that are not repeated |
+| Failed wake | A machine that never wakes, with routes that are always ready | A client left hanging, magic packets that are not repeated |
 | HTTPS | Configured certificate and key | The certificate is not served |
 | Stop during a request | `SIGTERM` while a response streams | A cut response, unclean exit |
 | Closed TCP client | The client closes while its destination stays silent and open | The connection counts forever and blocks the suspend |
