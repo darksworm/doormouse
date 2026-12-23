@@ -24,6 +24,7 @@ func TestContainerImage(t *testing.T) {
 	suite := buildSuite(t)
 
 	t.Run("runtime", func(t *testing.T) {
+		t.Parallel()
 		for _, uid := range []int{1000, 1001} {
 			t.Run(strconv.Itoa(uid), func(t *testing.T) {
 				t.Parallel()
@@ -85,6 +86,7 @@ func TestContainerImage(t *testing.T) {
 	})
 
 	t.Run("migration", func(t *testing.T) {
+		t.Parallel()
 		for _, readOnly := range []bool{false, true} {
 			name := "writable_directory"
 			if readOnly {
@@ -138,6 +140,21 @@ func TestContainerImage(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("connected_client_keeps_machine_awake", suite.connectedClientKeepsMachineAwake)
+	t.Run("client_hostname_is_logged", suite.clientHostnameIsLogged)
+	t.Run("legacy_config_and_its_migrated_copy", suite.legacyConfigAndItsMigratedCopyRunTheWholeCycle)
+	t.Run("idle_shutdown_over_http", suite.idleShutdownOverHTTP)
+	t.Run("host_header_chooses_route", suite.hostHeaderChoosesRouteAndRouteOptions)
+	t.Run("machine_that_never_wakes", suite.machineThatNeverWakesFailsTheClient)
+	t.Run("https_listener", suite.httpsListenerServesTheConfiguredCertificate)
+	t.Run("stop_waits_for_request_in_flight", suite.stopWaitsForTheRequestInFlight)
+
+	t.Run("fix_closed_tcp_client_is_released", suite.closedTCPClientIsReleased)
+	t.Run("fix_half_closed_tcp_client_gets_late_reply", suite.halfClosedTCPClientGetsLateReply)
+	t.Run("fix_silent_ssh_host_does_not_block_other_machines", suite.silentSSHHostDoesNotBlockOtherMachines)
+	t.Run("fix_no_backend_connection_left", suite.proxiedRequestsLeaveNoBackendConnection)
+	t.Run("fix_negative_threshold_stops_the_start", suite.negativeThresholdStopsTheStart)
 
 	t.Run("capability_required", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

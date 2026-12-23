@@ -108,7 +108,8 @@ func main() {
 	http.HandleFunc("/state", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"awake": awake.Load(), "wakes": wakes.Load(), "shutdowns": shutdowns.Load(),
-			"packets": packetsSeen(),
+			"packets": packetsSeen(), "heldConns": heldConns.Load(), "silentLogins": silentLogins.Load(),
+			"openRouteConns": openRouteConns.Load(), "seenRouteConns": seenRouteConns.Load(),
 		})
 	})
 	http.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
@@ -120,6 +121,10 @@ func main() {
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.Copy(w, r.Body)
 	})
+	handleFlows()
+	go serveRouteOnly()
+	go acceptEach(":19091", holdOrReplyLate)
+	go acceptEach(":2223", acceptLoginButStaySilent)
 	server := &http.Server{Addr: ":18080", ReadHeaderTimeout: 5 * time.Second}
 	log.Print("backend ready")
 	must(server.ListenAndServe())
@@ -138,8 +143,7 @@ func listenForMagicPackets(udp net.PacketConn, localIP string) {
 		packets.seen[mac.String()+"@"+localIP]++
 		packets.Unlock()
 		if bytes.Equal(mac, wakeMAC) {
-			wakes.Add(1)
-			awake.Store(true)
+			wake()
 		}
 	}
 }
@@ -187,8 +191,7 @@ func serveSSH(conn net.Conn, config *ssh.ServerConfig) {
 				_ = request.Reply(false, nil)
 				continue
 			}
-			awake.Store(false)
-			shutdowns.Add(1)
+			suspend()
 			_ = request.Reply(true, nil)
 			_, _ = session.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 			break

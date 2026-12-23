@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"encoding/pem"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,6 +33,23 @@ var httpClient = &http.Client{
 	Transport: &http.Transport{DisableKeepAlives: true},
 }
 
+const (
+	prebuiltImageVariable      = "DOORMOUSE_E2E_IMAGE"
+	testsThatMostlyWaitAtATime = "8"
+)
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	parallelChosenByCaller := false
+	flag.Visit(func(f *flag.Flag) { parallelChosenByCaller = parallelChosenByCaller || f.Name == "test.parallel" })
+	if !parallelChosenByCaller {
+		if err := flag.Set("test.parallel", testsThatMostlyWaitAtATime); err != nil {
+			panic(err)
+		}
+	}
+	os.Exit(m.Run())
+}
+
 type suite struct {
 	image, backend string
 	privateKey     []byte
@@ -46,6 +64,27 @@ func buildSuite(t *testing.T) suite {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	dir := t.TempDir()
+	image := os.Getenv(prebuiltImageVariable)
+	if image == "" {
+		image = buildReleaseImage(ctx, t)
+	}
+	t.Logf("image under test: %s", image)
+	backend := filepath.Join(dir, "backend")
+	compileGo(t, ".", "./testdata/backend", backend)
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	must(t, err)
+	key, err := ssh.MarshalPrivateKey(private, "doormouse e2e")
+	must(t, err)
+	signer, err := ssh.NewSignerFromKey(private)
+	must(t, err)
+	return suite{
+		image: image, backend: backend,
+		privateKey: pem.EncodeToMemory(key), publicKey: string(ssh.MarshalAuthorizedKey(signer.PublicKey())),
+	}
+}
+
+func buildReleaseImage(ctx context.Context, t *testing.T) string {
+	t.Helper()
 	platform := "linux/" + runtime.GOARCH
 	osName, arch := "linux", runtime.GOARCH
 	var buildLog bytes.Buffer
@@ -63,18 +102,7 @@ func buildSuite(t *testing.T) suite {
 	if err != nil {
 		t.Fatalf("release image build: %v\n%s", err, &buildLog)
 	}
-	backend := filepath.Join(dir, "backend")
-	compileGo(t, ".", "./testdata/backend", backend)
-	_, private, err := ed25519.GenerateKey(rand.Reader)
-	must(t, err)
-	key, err := ssh.MarshalPrivateKey(private, "doormouse e2e")
-	must(t, err)
-	signer, err := ssh.NewSignerFromKey(private)
-	must(t, err)
-	return suite{
-		image: image.(*tc.DockerContainer).Image, backend: backend,
-		privateKey: pem.EncodeToMemory(key), publicKey: string(ssh.MarshalAuthorizedKey(signer.PublicKey())),
-	}
+	return image.(*tc.DockerContainer).Image
 }
 
 func compileGo(t *testing.T, dir, pkg, output string) {
@@ -174,14 +202,31 @@ func (m machine) proxyOptions(readOnly bool, uid int) []tc.ContainerCustomizer {
 		tc.WithWaitStrategy(wait.ForListeningPort("443/tcp")),
 	}
 	for _, name := range m.networks {
-		options = append(options, network.WithNetworkName(nil, name))
+		options = append(options, network.WithNetworkName([]string{"proxy"}, name))
 	}
 	return options
 }
 
+func (s suite) proxy(t *testing.T, m machine) *tc.DockerContainer {
+	t.Helper()
+	return startContainer(t, s.image, m.proxyOptions(false, 1000)...)
+}
+
+func (s suite) client(t *testing.T, m machine) *tc.DockerContainer {
+	t.Helper()
+	return startContainer(t, s.image,
+		tc.WithEntrypoint("sleep"), tc.WithCmd("600"),
+		network.WithNetworkName([]string{"client"}, m.networks["backend"]),
+		tc.WithHostConfigModifier(func(h *container.HostConfig) {
+			forwardStopSignal := true
+			h.Init = &forwardStopSignal
+		}),
+	)
+}
+
 func startContainer(t *testing.T, image string, options ...tc.ContainerCustomizer) *tc.DockerContainer {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	c, err := tc.Run(ctx, image, options...)
 	tc.CleanupContainer(t, c)
@@ -197,9 +242,20 @@ func startContainer(t *testing.T, image string, options ...tc.ContainerCustomize
 }
 
 type machineState struct {
-	Awake            bool
-	Wakes, Shutdowns int
-	Packets          map[string]int
+	Awake                          bool
+	Wakes, Shutdowns               int
+	Packets                        map[string]int
+	HeldConns, SilentLogins        int
+	OpenRouteConns, SeenRouteConns int
+}
+
+func (m machine) release(t *testing.T) {
+	t.Helper()
+	url, err := m.backend.PortEndpoint(context.Background(), "18080/tcp", "http")
+	must(t, err)
+	response, err := httpClient.Post(url+"/release", "", nil)
+	must(t, err)
+	response.Body.Close()
 }
 
 func (m machine) state(t *testing.T) machineState {
@@ -224,6 +280,17 @@ func eventually(t *testing.T, timeout time.Duration, condition func() bool) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("condition not met within %s", timeout)
+}
+
+func throughout(t *testing.T, duration time.Duration, condition func() bool) {
+	t.Helper()
+	started := time.Now()
+	for time.Since(started) < duration {
+		if !condition() {
+			t.Fatalf("condition broke after %s, must hold for %s", time.Since(started).Round(time.Second), duration)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 func execIn(t *testing.T, c tc.Container, args ...string) string {
@@ -288,6 +355,26 @@ machine = "backend"
 listen_port = 993
 destination = "backend:19090"
 `
+
+const healthCheckAndThreshold = `
+health_check = "http://backend:18080/health"
+inactivity_threshold = "1s"
+`
+
+const flowRoutes = `
+[[routes]]
+machine = "backend"
+hostname = "service.test"
+destination = "http://backend:18081"
+health_check = "http://backend:18080/health"
+[[routes]]
+machine = "backend"
+listen_port = 993
+destination = "backend:19091"
+health_check = "http://backend:18080/health"
+`
+
+const flowConfig = configHeader + "[[machines]]\n" + machineFields + healthCheckAndThreshold + flowRoutes
 
 const twoInterfaceConfig = configHeader + `[[machines]]
 name = "backend"
