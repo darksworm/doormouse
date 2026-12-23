@@ -21,7 +21,10 @@ import (
 	tc "github.com/testcontainers/testcontainers-go"
 )
 
-const longerThanTwoIdleChecks = 25 * time.Second
+const (
+	longerThanOneIdleCheck  = 11 * time.Second
+	longerThanTwoIdleChecks = 25 * time.Second
+)
 
 func (s suite) connectedClientKeepsMachineAwake(t *testing.T) {
 	t.Parallel()
@@ -175,9 +178,10 @@ wol_port = 9009
 shutdown_http_url = "http://backend:18080/shutdown"
 shutdown_http_method = "PUT"
 shutdown_http_ok_status = 409
-`+healthCheckAndThreshold+flowRoutes, 1000, 1000)
+`+strings.Replace(healthCheckAndThreshold, `"1s"`, `"15s"`, 1)+flowRoutes, 1000, 1000)
 	proxy := s.proxy(t, m)
 	assertHTTP(t, proxy)
+	throughout(t, longerThanOneIdleCheck, func() bool { return m.state(t).Shutdowns == 0 })
 	eventually(t, 25*time.Second, func() bool { return m.state(t).Shutdowns > 0 })
 	eventually(t, 5*time.Second, func() bool {
 		return strings.Contains(containerLogs(t, proxy), "Machine backend has been shut down")

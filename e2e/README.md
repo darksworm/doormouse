@@ -28,7 +28,7 @@ These scenarios are covered:
 | Connected client | Raw TCP, a streamed HTTP response and an upgraded HTTP connection, each held longer than two idle checks | A machine suspended under a connected client, a response that is buffered instead of streamed, a broken upgrade, no suspend after the client leaves |
 | Client hostname | Request from a named client container with `client_hostname_lookup` on | The request log does not name the client |
 | Legacy cycle | Wake and suspend with a legacy config, then with its migrated copy | A migrated copy that does not behave like the original |
-| HTTP shutdown | `PUT` that answers 409, configured as the expected status | Wrong method or status handling, no suspend |
+| HTTP shutdown | `PUT` that answers 409, configured as the expected status, after a 15 second threshold | Wrong method or status handling, a suspend before the threshold, no suspend |
 | Route choice | Unknown host, `preserve_host` on and off, a route that is ready later than its machine | Wrong route or `Host` header, forwarding before the route is ready |
 | Failed wake | A machine that never wakes, with routes that are always ready | A client left hanging, magic packets that are not repeated |
 | HTTPS | Configured certificate and key | The certificate is not served |
