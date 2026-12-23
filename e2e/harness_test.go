@@ -226,7 +226,7 @@ func (s suite) client(t *testing.T, m machine) *tc.DockerContainer {
 
 func startContainer(t *testing.T, image string, options ...tc.ContainerCustomizer) *tc.DockerContainer {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	c, err := tc.Run(ctx, image, options...)
 	tc.CleanupContainer(t, c)
