@@ -267,6 +267,21 @@ func blockingResolver() *net.Resolver {
 	}
 }
 
+func TestClientResolverRefreshedEntryIsStillEvictedOnceItIsTheOldest(t *testing.T) {
+	r := newClientResolver(true)
+	r.maxEntries = 2
+	r.store("192.0.2.1", "first.example")
+	r.store("192.0.2.2", "second.example")
+	r.store("192.0.2.1", "renewed.example")
+
+	r.store("192.0.2.3", "third.example")
+	r.store("192.0.2.4", "fourth.example")
+
+	if r.hasKey("192.0.2.1") || !r.hasKey("192.0.2.3") {
+		t.Fatal("the refreshed entry stays forever and pushes out newer clients")
+	}
+}
+
 func TestLookupClientAddrHonoursTimeout(t *testing.T) {
 	const timeout = 50 * time.Millisecond
 
