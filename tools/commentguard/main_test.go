@@ -134,6 +134,8 @@ var verdictCases = []verdictCase{
 	{name: "workaround without link fails", files: map[string]string{"a.go": src("// why: this works around a lipgloss bug with odd widths in centred text\nfunc f() {}\n")}, baseline: "why-budget\t1\n", wantFailed: 1, wantInvalid: "names its upstream issue"},
 	{name: "unparsable file fails", files: map[string]string{"a.go": "package a\nfunc {\n"}, wantFailed: 1, wantInvalid: "does not parse"},
 	{name: "file at its baseline passes", files: map[string]string{"pkg/a.go": src("// one\nvar x = 1\n\n// two\nvar y = 2\n")}, baseline: "pkg/a.go\t2\n"},
+	{name: "comment below a build constraint fails", files: map[string]string{"a.go": "//go:build unix\n\npackage a\n\n// note\nvar x = 1\n"}, wantFailed: 1},
+	{name: "file over its baseline fails behind a file within it", files: map[string]string{"pkg/a.go": src("// one\nvar x = 1\n"), "pkg/b.go": src("// two\nvar y = 2\n")}, baseline: "pkg/a.go\t1\n", wantFailed: 1},
 	{name: "file one over its baseline fails", files: map[string]string{"pkg/a.go": src("// one\nvar x = 1\n\n// two\nvar y = 2\n\n// three\nvar z = 3\n")}, baseline: "pkg/a.go\t2\n", wantFailed: 1},
 	{name: "new file with a comment fails", files: map[string]string{"pkg/new.go": src("// note\nvar x = 1\n")}, baseline: "pkg/a.go\t2\n", wantFailed: 1},
 	{name: "starred file passes", files: map[string]string{"cmd/app/model.go": src("// note\nvar x = 1\n")}, baseline: "cmd/app/model.go\t*\n"},
