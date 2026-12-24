@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.1](https://github.com/darksworm/doormouse/compare/v2.2.0...v2.2.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* idle shutdown, SSH time limit, backend connections and inactivity_threshold ([#58](https://github.com/darksworm/doormouse/issues/58)) ([f84b549](https://github.com/darksworm/doormouse/commit/f84b549b4911d9fabf659a2ce03297691901c118))
+
 ## [2.2.0](https://github.com/darksworm/doormouse/compare/v2.1.0...v2.2.0) (2026-11-11)
 
 
