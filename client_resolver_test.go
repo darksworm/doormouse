@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/http/httptest"
 	"strings"
@@ -185,6 +187,25 @@ func TestClientResolverPrunesExpiredBeforeEvicting(t *testing.T) {
 	}
 }
 
+func TestClientResolverPrunesEveryExpiredEntryToMakeRoomForLaterClients(t *testing.T) {
+	r := newClientResolver(true)
+	r.maxEntries = 3
+	r.store("192.0.2.1", "old.example")
+	r.store("192.0.2.2", "old.example")
+	r.store("192.0.2.3", "fresh.example")
+	r.ageKey("192.0.2.1", time.Hour)
+	r.ageKey("192.0.2.2", time.Hour)
+
+	r.store("192.0.2.4", "new.example")
+	r.store("192.0.2.5", "newer.example")
+
+	for _, ip := range []string{"192.0.2.3", "192.0.2.4", "192.0.2.5"} {
+		if !r.hasKey(ip) {
+			t.Errorf("%s was evicted although two expired entries made room", ip)
+		}
+	}
+}
+
 func TestClientResolverUpdateAtCapacityDoesNotEvict(t *testing.T) {
 	r := newClientResolver(true)
 	r.maxEntries = 2
@@ -279,6 +300,59 @@ func TestLookupClientAddrPropagatesResolverError(t *testing.T) {
 	}
 	if _, err := lookupClientAddr(unreachable, "192.0.2.51", time.Second); err == nil {
 		t.Fatal("expected an error when the lookup yields no name")
+	}
+}
+
+func resolverThatNamesEveryAddress(hostname string) *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(context.Context, string, string) (net.Conn, error) {
+			client, server := net.Pipe()
+			go answerPTRQueryOverTCP(server, hostname)
+			return client, nil
+		},
+	}
+}
+
+func answerPTRQueryOverTCP(conn net.Conn, hostname string) {
+	defer conn.Close()
+	var length uint16
+	if err := binary.Read(conn, binary.BigEndian, &length); err != nil {
+		return
+	}
+	query := make([]byte, length)
+	if _, err := io.ReadFull(conn, query); err != nil {
+		return
+	}
+	const headerSize, typeAndClassSize = 12, 4
+	questionEnd := headerSize
+	for query[questionEnd] != 0 {
+		questionEnd += 1 + int(query[questionEnd])
+	}
+	questionEnd += 1 + typeAndClassSize
+
+	var name []byte
+	for _, label := range strings.Split(hostname, ".") {
+		name = append(append(name, byte(len(label))), label...)
+	}
+	name = append(name, 0)
+
+	reply := []byte{query[0], query[1], 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0}
+	reply = append(reply, query[headerSize:questionEnd]...)
+	reply = append(reply, 0xc0, headerSize, 0, 12, 0, 1, 0, 0, 0, 60, 0, byte(len(name)))
+	reply = append(reply, name...)
+	_, _ = conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(reply))), reply...))
+}
+
+func TestClientAddr_NamesTheClientFromItsPTRRecord(t *testing.T) {
+	tp := newTestProxy(t, nil)
+	tp.svc.clientResolver = newClientResolver(true)
+	tp.svc.clientResolver.resolver = resolverThatNamesEveryAddress("laptop.lan")
+	req := httptest.NewRequest("GET", "/", nil)
+	req.RemoteAddr = "192.0.2.10:5000"
+
+	if got := tp.svc.clientAddr(req); got != "192.0.2.10:5000 (hostname: laptop.lan)" {
+		t.Errorf("clientAddr = %q, want the name from the PTR record", got)
 	}
 }
 
