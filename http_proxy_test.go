@@ -60,7 +60,7 @@ func TestProxyRequest_FinishedRequestsLeaveNoIdleBackendConnections(t *testing.T
 func TestBackendTransport_GivesUpOnABackendThatNeverFinishesTheTLSHandshake(t *testing.T) {
 	transport := newTestProxy(t, nil).svc.newBackendTransport()
 	transport.TLSHandshakeTimeout /= 100
-	silent := t1AcceptInto(t, make(chan net.Conn, 1))
+	silent := sshHostThat(t, func(net.Conn) {})
 	ctx, cancel := context.WithTimeout(context.Background(), t1Patience)
 	defer cancel()
 	request := httptest.NewRequest("GET", "https://"+silent, nil).WithContext(ctx)
