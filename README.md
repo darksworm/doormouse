@@ -386,6 +386,11 @@ To turn one off:
 With `ssl_certificate` set, clients can use HTTP/2. There the read and write
 timeouts end only the one request, not the whole connection.
 
+If `response_header_timeout` is `"0"` and the backend stays silent, an HTTP/1.1
+client can wait with no time limit. There, `server_write_timeout` takes effect
+only when doormouse writes to the client, and a silent backend gives it nothing
+to write. Over HTTP/2, `server_write_timeout` still ends the request on time.
+
 TCP routes do not use these settings. Once a TCP connection is through, its
 bytes flow with no time limit.
 
@@ -395,8 +400,13 @@ bytes flow with no time limit.
 doormouse has read the request headers, so the wake wait counts against it.
 That wait can take up to `timeout` for the machine, and then up to `timeout`
 again for the route.
-When it runs out, doormouse cuts the response off, even while data is still
-flowing. With the default of 10 minutes, these end early:
+Each wait can last longer than `timeout`. doormouse looks at the timer only
+between health checks, and each check can take up to 5 seconds. If checks take
+longer than `poll_interval`, more than one can run after `timeout` has passed.
+The route wait also starts with one check before its timer starts.
+
+When `server_write_timeout` runs out, doormouse cuts the response off, even
+while data is still flowing. With the default of 10 minutes, these end early:
 
 - **Server-Sent Events (SSE) streams**, such as live status feeds. Most clients
   reconnect, so you see a reconnect every 10 minutes.
