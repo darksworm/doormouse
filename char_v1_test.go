@@ -525,12 +525,34 @@ func TestChar_V1_Start_HeaderSizeLimit(t *testing.T) {
 	}
 }
 
-func TestChar_V1_Start_RedirectsAPathThatIsNotClean(t *testing.T) {
-	addr := newV1Rig(t, nil).serve(t)
+func v1EchoRequest(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	fmt.Fprintf(w, "%s %s %s", r.Method, r.RequestURI, body)
+}
 
-	response, err := v1Exchange(addr, "POST /a//b HTTP/1.1\r\nHost: nowhere.test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+func TestChar_V1_Start_PassesThePathOnAsTheClientSentIt(t *testing.T) {
+	paths := []string{
+		"/",
+		"/a/b",
+		"/a/b/?q=1//2",
+		"/proxy/https%3A%2F%2Fnas.local%2Fx.png",
+		"/bucket//key",
+		"//bucket//key",
+		"/a/./b",
+		"/a/../b",
+		"/../a",
+		"/a%2Fb//c",
+	}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			addr := newV1Rig(t, http.HandlerFunc(v1EchoRequest)).serve(t)
 
-	if !strings.HasPrefix(response, "HTTP/1.1 30") || !strings.Contains(response, "\r\nLocation: /a/b\r\n") {
-		t.Errorf("got %q and error %v, want a redirect to /a/b", response, err)
+			response, err := v1Exchange(addr, "POST "+path+" HTTP/1.1\r\nHost: "+testHostname+
+				"\r\nConnection: close\r\nContent-Length: 4\r\n\r\ndata")
+
+			if want := "\r\n\r\nPOST " + path + " data"; !strings.HasSuffix(response, want) {
+				t.Errorf("got %q and error %v, want it to end with %q", response, err, want)
+			}
+		})
 	}
 }
