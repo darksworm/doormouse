@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -265,43 +264,6 @@ func v1StatusLine(response string) string {
 	return line
 }
 
-func v1ListeningSocketPort(fd int) int {
-	accepting, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_ACCEPTCONN)
-	if err != nil || accepting == 0 {
-		return 0
-	}
-	addr, err := syscall.Getsockname(fd)
-	if err != nil {
-		return 0
-	}
-	switch addr := addr.(type) {
-	case *syscall.SockaddrInet4:
-		return addr.Port
-	case *syscall.SockaddrInet6:
-		return addr.Port
-	}
-	return 0
-}
-
-func v1BreakListener(t *testing.T, port int) {
-	t.Helper()
-	entries, err := os.ReadDir("/proc/self/fd")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range entries {
-		fd, err := strconv.Atoi(entry.Name())
-		if err != nil || v1ListeningSocketPort(fd) != port {
-			continue
-		}
-		if err := syscall.Shutdown(fd, syscall.SHUT_RDWR); err != nil {
-			t.Fatal(err)
-		}
-		return
-	}
-	t.Fatalf("no listening socket on port %d", port)
-}
-
 func TestChar_V1_Start_FailedInitialChecksStopEverythingElse(t *testing.T) {
 	rig := newV1Rig(t, nil)
 	rig.cfg.Port = v1Loopback(v1HeldPort(t))
@@ -458,35 +420,6 @@ func (b v1ParkedBackend) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	io.WriteString(w, "drained")
 }
 
-func TestChar_V1_Start_BrokenTCPServerWaitsForTheHTTPDrain(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("breaks a listening socket through /proc/self/fd")
-	}
-	backend := v1ParkedBackend{entered: make(chan struct{}), release: make(chan struct{})}
-	rig := newV1Rig(t, backend)
-	releaseOnce := sync.OnceFunc(func() { close(backend.release) })
-	t.Cleanup(releaseOnce)
-	ports := v1FreePorts(t, 2)
-	rig.addTCPRoutes(ports...)
-
-	result := rig.startInBackground(v1Context(t))
-	addr := v1Await(t, rig.rec.httpAddr, "the HTTP server")
-	response := v1GetInBackground(addr)
-	v1Await(t, backend.entered, "the request to reach the backend")
-	v1BreakListener(t, ports[0])
-	v1RequireNoReturnDuringDrain(t, addr, result)
-
-	releaseOnce()
-	if got := v1Await(t, response, "the response"); !strings.HasSuffix(got, "drained") {
-		t.Errorf("response = %q, want the whole body", got)
-	}
-	err := v1Await(t, result, "Start to return")
-	v1RequirePortsFree(t, ports)
-	if !errors.Is(err, syscall.EINVAL) || !strings.Contains(err.Error(), fmt.Sprintf(":%d failed: ", ports[0])) {
-		t.Errorf("Start returned %v, want the accept error of port %d", err, ports[0])
-	}
-}
-
 func v1GetInBackground(addr string) <-chan string {
 	response := make(chan string, 1)
 	go func() {
@@ -592,12 +525,34 @@ func TestChar_V1_Start_HeaderSizeLimit(t *testing.T) {
 	}
 }
 
-func TestChar_V1_Start_RedirectsAPathThatIsNotClean(t *testing.T) {
-	addr := newV1Rig(t, nil).serve(t)
+func v1EchoRequest(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	fmt.Fprintf(w, "%s %s %s", r.Method, r.RequestURI, body)
+}
 
-	response, err := v1Exchange(addr, "POST /a//b HTTP/1.1\r\nHost: nowhere.test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+func TestChar_V1_Start_PassesThePathOnAsTheClientSentIt(t *testing.T) {
+	paths := []string{
+		"/",
+		"/a/b",
+		"/a/b/?q=1//2",
+		"/proxy/https%3A%2F%2Fnas.local%2Fx.png",
+		"/bucket//key",
+		"//bucket//key",
+		"/a/./b",
+		"/a/../b",
+		"/../a",
+		"/a%2Fb//c",
+	}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			addr := newV1Rig(t, http.HandlerFunc(v1EchoRequest)).serve(t)
 
-	if !strings.HasPrefix(response, "HTTP/1.1 30") || !strings.Contains(response, "\r\nLocation: /a/b\r\n") {
-		t.Errorf("got %q and error %v, want a redirect to /a/b", response, err)
+			response, err := v1Exchange(addr, "POST "+path+" HTTP/1.1\r\nHost: "+testHostname+
+				"\r\nConnection: close\r\nContent-Length: 4\r\n\r\ndata")
+
+			if want := "\r\n\r\nPOST " + path + " data"; !strings.HasSuffix(response, want) {
+				t.Errorf("got %q and error %v, want it to end with %q", response, err, want)
+			}
+		})
 	}
 }

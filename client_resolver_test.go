@@ -318,18 +318,18 @@ func TestLookupClientAddrPropagatesResolverError(t *testing.T) {
 	}
 }
 
-func resolverThatNamesEveryAddress(hostname string) *net.Resolver {
+func resolverThatNamesEveryAddress(hostnames ...string) *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(context.Context, string, string) (net.Conn, error) {
 			client, server := net.Pipe()
-			go answerPTRQueryOverTCP(server, hostname)
+			go answerPTRQueryOverTCP(server, hostnames)
 			return client, nil
 		},
 	}
 }
 
-func answerPTRQueryOverTCP(conn net.Conn, hostname string) {
+func answerPTRQueryOverTCP(conn net.Conn, hostnames []string) {
 	defer conn.Close()
 	var length uint16
 	if err := binary.Read(conn, binary.BigEndian, &length); err != nil {
@@ -346,17 +346,32 @@ func answerPTRQueryOverTCP(conn net.Conn, hostname string) {
 	}
 	questionEnd += 1 + typeAndClassSize
 
+	reply := []byte{query[0], query[1], 0x81, 0x80, 0, 1, 0, byte(len(hostnames)), 0, 0, 0, 0}
+	reply = append(reply, query[headerSize:questionEnd]...)
+	for _, hostname := range hostnames {
+		name := encodeDNSName(hostname)
+		reply = append(reply, 0xc0, headerSize, 0, 12, 0, 1, 0, 0, 0, 60, 0, byte(len(name)))
+		reply = append(reply, name...)
+	}
+	_, _ = conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(reply))), reply...))
+}
+
+func encodeDNSName(hostname string) []byte {
 	var name []byte
 	for _, label := range strings.Split(hostname, ".") {
 		name = append(append(name, byte(len(label))), label...)
 	}
-	name = append(name, 0)
+	return append(name, 0)
+}
 
-	reply := []byte{query[0], query[1], 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0}
-	reply = append(reply, query[headerSize:questionEnd]...)
-	reply = append(reply, 0xc0, headerSize, 0, 12, 0, 1, 0, 0, 0, 60, 0, byte(len(name)))
-	reply = append(reply, name...)
-	_, _ = conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(reply))), reply...))
+func TestLookupClientAddr_FirstPTRNameWins(t *testing.T) {
+	resolver := resolverThatNamesEveryAddress("laptop.lan", "alias.lan", "old-name.lan")
+
+	host, err := lookupClientAddr(resolver, "192.0.2.52", time.Second)
+
+	if err != nil || host != "laptop.lan." {
+		t.Errorf("lookupClientAddr = (%q, %v), want the first of the 3 names, laptop.lan.", host, err)
+	}
 }
 
 func TestClientAddr_NamesTheClientFromItsPTRRecord(t *testing.T) {
