@@ -233,6 +233,7 @@ func TestChar_M1_Main(t *testing.T) {
 	t.Run("LegacyConfigIsMigratedBeforeItIsValidated", binary.legacyConfigIsMigratedBeforeItIsValidated)
 	t.Run("PipedLegacyConfigIsUsedUpByTheMigration", binary.pipedLegacyConfigIsUsedUpByTheMigration)
 	t.Run("UnreadableSSHKeyIsAWarningBeforeTheStart", binary.unreadableSSHKeyIsAWarning)
+	t.Run("UnusableSettingIsAnErrorBeforeTheStart", binary.unusableSettingIsAnError)
 }
 
 const m1FirstLine = "[INFO] Starting doormouse version `dev`"
