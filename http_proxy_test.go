@@ -10,6 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/url"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -97,5 +101,176 @@ func TestBackendTransport_SpeaksHTTP2ToAnHTTPSBackendThatOffersIt(t *testing.T) 
 
 	if got, err := io.ReadAll(response.Body); err != nil || string(got) != "HTTP/2.0" {
 		t.Errorf("the backend saw protocol %q (%v), want HTTP/2.0", got, err)
+	}
+}
+
+type http2Rig struct {
+	*p1Rig
+	transport   *http.Transport
+	connections *backendConnections
+}
+
+func newHTTP2Rig(t *testing.T, handler http.HandlerFunc) *http2Rig {
+	t.Helper()
+	rig := &http2Rig{p1Rig: p1NewRig(t, nil), connections: &backendConnections{open: map[net.Conn]bool{}}}
+	rig.backend = httptest.NewUnstartedServer(handler)
+	rig.backend.EnableHTTP2 = true
+	rig.backend.Config.ConnState = rig.connections.track
+	rig.backend.StartTLS()
+	t.Cleanup(rig.backend.Close)
+	rig.route.Destination = rig.backend.URL
+	trusted := x509.NewCertPool()
+	trusted.AddCert(rig.backend.Certificate())
+	rig.transport = rig.svc.newBackendTransport()
+	rig.transport.TLSClientConfig = &tls.Config{RootCAs: trusted}
+	return rig
+}
+
+func (rig *http2Rig) forward(w http.ResponseWriter, r *http.Request) {
+	target, err := url.Parse(rig.route.Destination)
+	if err != nil {
+		panic(err)
+	}
+	rig.svc.forward(w, r, rig.route, target, rig.transport.Clone())
+}
+
+func (rig *http2Rig) mustCloseEveryConnection(t *testing.T) {
+	t.Helper()
+	waitFor(t, 5*time.Second, "every backend connection to close", func() bool {
+		return rig.connections.count() == 0
+	})
+}
+
+func TestForward_ClientThatGivesUpOnASilentBackendLeavesNoHTTP2Connection(t *testing.T) {
+	arrived := make(chan struct{})
+	rig := newHTTP2Rig(t, func(_ http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-r.Context().Done()
+	})
+
+	for range 20 {
+		ctx, giveUp := context.WithCancel(context.Background())
+		go func() {
+			<-arrived
+			giveUp()
+		}()
+		rig.forward(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil).WithContext(ctx))
+	}
+
+	rig.mustCloseEveryConnection(t)
+}
+
+func TestForward_ClientThatGivesUpBeforeItsRequestIsSentLeavesNoHTTP2Connection(t *testing.T) {
+	rig := newHTTP2Rig(t, func(http.ResponseWriter, *http.Request) {})
+
+	ctx, giveUp := context.WithCancel(context.Background())
+	gone := make(chan struct{})
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		TLSHandshakeDone: func(tls.ConnectionState, error) {
+			giveUp()
+			<-gone
+		},
+	})
+
+	rig.forward(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil).WithContext(ctx))
+	close(gone)
+
+	rig.mustCloseEveryConnection(t)
+}
+
+func TestForward_BackendGetsOnlyTheClientHeadersAndTheForwardedAddress(t *testing.T) {
+	seen := make(chan http.Header, 1)
+	record := func(_ http.ResponseWriter, r *http.Request) { seen <- r.Header }
+	overHTTP1, overHTTP2 := p1NewRig(t, record), newHTTP2Rig(t, record)
+	want := http.Header{"X-Client": {"kept"}, "User-Agent": {"client/1"}, "X-Forwarded-For": {"192.0.2.1"}}
+
+	for protocol, forward := range map[string]func(http.ResponseWriter, *http.Request){
+		"HTTP/1": func(w http.ResponseWriter, r *http.Request) { overHTTP1.svc.proxyRequest(w, r, overHTTP1.route) },
+		"HTTP/2": overHTTP2.forward,
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("X-Client", "kept")
+		r.Header.Set("User-Agent", "client/1")
+
+		forward(httptest.NewRecorder(), r)
+
+		if got := <-seen; !reflect.DeepEqual(got, want) {
+			t.Errorf("the %s backend got headers %v, want %v", protocol, got, want)
+		}
+	}
+}
+
+func (rig *http2Rig) shortenIdleTimeout() (longerThanIdle time.Duration) {
+	rig.transport.IdleConnTimeout = 50 * time.Millisecond
+	return 4 * rig.transport.IdleConnTimeout
+}
+
+func (rig *http2Rig) serveForward(t *testing.T) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(rig.forward))
+	t.Cleanup(server.Close)
+	return server.Listener.Addr().String()
+}
+
+func TestForward_HTTP2StreamSurvivesAPauseLongerThanTheIdleTimeout(t *testing.T) {
+	resume := make(chan struct{})
+	rig := newHTTP2Rig(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%s first\n", r.Proto)
+		w.(http.Flusher).Flush()
+		select {
+		case <-resume:
+			fmt.Fprint(w, "last\n")
+		case <-r.Context().Done():
+		}
+	})
+	pause := rig.shortenIdleTimeout()
+
+	resp := p1Send(t, rig.serveForward(t), "").mustReadHead(t, http.StatusOK)
+	p1MustRead(t, resp.Body, "HTTP/2.0 first\n")
+	time.Sleep(pause)
+	close(resume)
+	p1MustRead(t, resp.Body, "last\n")
+
+	if rest, err := io.ReadAll(resp.Body); err != nil || len(rest) != 0 {
+		t.Errorf("after the last chunk the client got %q (%v), want a clean end", rest, err)
+	}
+	rig.mustCloseEveryConnection(t)
+}
+
+func TestForward_WebSocketToAnHTTP2BackendSurvivesAPauseLongerThanTheIdleTimeout(t *testing.T) {
+	rig := newHTTP2Rig(t, p1EchoAfterUpgrade)
+	pause := rig.shortenIdleTimeout()
+
+	client := p1Send(t, rig.serveForward(t), "Connection: Upgrade\r\nUpgrade: websocket\r\n")
+	client.mustReadHead(t, http.StatusSwitchingProtocols)
+	client.mustEcho(t, "early\n")
+	time.Sleep(pause)
+	client.mustEcho(t, "late\n")
+
+	client.Close()
+	rig.mustReleaseTheMachine(t)
+}
+
+type slowResponseWriter struct {
+	*httptest.ResponseRecorder
+	beforeWrite func()
+}
+
+func (w slowResponseWriter) Write(p []byte) (int, error) {
+	w.beforeWrite()
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestForward_SlowClientGetsTheWholeHTTP2AnswerAfterItsConnectionClosed(t *testing.T) {
+	answer := strings.Repeat("x", p1Megabyte)
+	rig := newHTTP2Rig(t, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, answer) })
+	rig.shortenIdleTimeout()
+	w := httptest.NewRecorder()
+
+	rig.forward(slowResponseWriter{w, func() { rig.mustCloseEveryConnection(t) }},
+		httptest.NewRequest("GET", "/", nil))
+
+	if w.Code != http.StatusOK || w.Body.String() != answer {
+		t.Errorf("client got status %d and %d bytes, want 200 and %d", w.Code, w.Body.Len(), len(answer))
 	}
 }
