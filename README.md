@@ -309,6 +309,9 @@ doormouse suspends a machine when both conditions hold:
 - No route has seen traffic for `inactivity_threshold`.
 - No forwarded connection is still open.
 
+The idle time starts again when a health check succeeds after a failed one, so a
+machine you switch on by hand stays up for at least the full threshold.
+
 The second condition matters. An `ssh` session is idle by nature, and a large
 upload can outlast the threshold. Neither should be cut off mid-flight.
 

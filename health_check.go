@@ -17,6 +17,7 @@ type EndpointHealthChecker struct {
 	initialCheckDone map[string]bool
 	initialCheckMu   sync.RWMutex
 	initialWaitGroup sync.WaitGroup
+	lastCheckPassed  sync.Map
 }
 
 func NewEndpointHealthChecker(logger Logger, clock Clock) *EndpointHealthChecker {
@@ -157,10 +158,16 @@ func (h *EndpointHealthChecker) checkMachine(ctx context.Context, machine *Machi
 
 	healthy := h.Check(checkCtx, machine.Config.HealthCheck, "", "background")
 
+	previousCheckPassed, _ := h.lastCheckPassed.Swap(machine, healthy)
+	cameUp := healthy && previousCheckPassed == false
+
 	machine.mu.Lock()
 	previousHealth := machine.IsHealthy
 	machine.IsHealthy = healthy
 	machine.LastCheck = h.clock.Now()
+	if cameUp {
+		machine.LastActivity = machine.LastCheck
+	}
 	machine.mu.Unlock()
 
 	return machineCheckResult{started: checkStarted, healthy: healthy, previousHealth: previousHealth}
