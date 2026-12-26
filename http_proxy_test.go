@@ -188,12 +188,18 @@ func TestForward_BackendGetsOnlyTheClientHeadersAndTheForwardedAddress(t *testin
 		"HTTP/1": func(w http.ResponseWriter, r *http.Request) { overHTTP1.svc.proxyRequest(w, r, overHTTP1.route) },
 		"HTTP/2": overHTTP2.forward,
 	} {
-		r := httptest.NewRequest("GET", "/", nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		r := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
 		r.Header.Set("X-Client", "kept")
 		r.Header.Set("User-Agent", "client/1")
+		w := httptest.NewRecorder()
 
-		forward(httptest.NewRecorder(), r)
+		forward(w, r)
 
+		if len(seen) == 0 {
+			t.Fatalf("the %s backend got no request, the client got status %d", protocol, w.Code)
+		}
 		if got := <-seen; !reflect.DeepEqual(got, want) {
 			t.Errorf("the %s backend got headers %v, want %v", protocol, got, want)
 		}
@@ -237,16 +243,29 @@ func TestForward_HTTP2StreamSurvivesAPauseLongerThanTheIdleTimeout(t *testing.T)
 	rig.mustCloseEveryConnection(t)
 }
 
-func TestForward_WebSocketToAnHTTP2BackendSurvivesAPauseLongerThanTheIdleTimeout(t *testing.T) {
-	rig := newHTTP2Rig(t, p1EchoAfterUpgrade)
-	pause := rig.shortenIdleTimeout()
+func (rig *http2Rig) trustBackendInWholeProcess(t *testing.T) {
+	t.Helper()
+	t.Setenv("GODEBUG", "x509usefallbackroots=1")
+	replaceSystemRootsOnce.Do(func() { x509.SetFallbackRoots(rig.transport.TLSClientConfig.RootCAs) })
+}
 
-	client := p1Send(t, rig.serveForward(t), "Connection: Upgrade\r\nUpgrade: websocket\r\n")
+var replaceSystemRootsOnce sync.Once
+
+func TestForward_WebSocketToAnHTTP2BackendSurvivesAPauseLongerThanTheIdleTimeout(t *testing.T) {
+	const pause = 1500 * time.Millisecond
+	rig := newHTTP2Rig(t, p1EchoAfterUpgrade)
+	if idle := rig.transport.IdleConnTimeout; pause <= idle {
+		t.Fatalf("the pause of %v must be longer than the idle timeout of %v", pause, idle)
+	}
+	rig.trustBackendInWholeProcess(t)
+
+	client := p1Send(t, rig.serve(t, 0), "Connection: Upgrade\r\nUpgrade: websocket\r\n")
 	client.mustReadHead(t, http.StatusSwitchingProtocols)
 	client.mustEcho(t, "early\n")
 	time.Sleep(pause)
 	client.mustEcho(t, "late\n")
 
+	rig.mustHold(t, 1, rig.clock.Now())
 	client.Close()
 	rig.mustReleaseTheMachine(t)
 }
