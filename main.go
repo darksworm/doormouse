@@ -281,8 +281,7 @@ type Machine struct {
 	IsHealthy    bool
 	LastCheck    time.Time
 	IsWaking     bool
-	wakeGen      int       // monotonically increasing generation counter for wake operations
-	wake         *wakeInfo // in-flight (or most recently completed) wake generation
+	wake         *wakeInfo // in-flight (or most recently completed) wake
 	LastActivity time.Time
 	openConns    int
 	// wolFailures holds the interfaces already reported as unreachable during
@@ -291,13 +290,11 @@ type Machine struct {
 	mu          sync.RWMutex
 }
 
-// wakeInfo carries the completion state of one wake generation. The error is
-// published and the done channel is closed in the same critical section
-// (finishWake), so a waiter that observes done always reads the result of the
-// exact generation it joined - even if a new wake has already started by
-// then.
+// wakeInfo carries the completion state of one wake. The error is published
+// and the done channel is closed in the same critical section (finishWake),
+// so a waiter that observes done always reads the result of the wake it
+// joined - even if a new wake has already started by then.
 type wakeInfo struct {
-	gen  int
 	done chan struct{}
 	err  error
 }
@@ -1434,8 +1431,8 @@ const wakeCheckReserve = 2 * time.Second
 // background context (see runWake), so it keeps going even if the client that
 // triggered it - or every client - times out, disconnects, or the proxy is
 // asked to shut down. All requests (the one that started the wake and any
-// that join it) merely wait on the shared completion channel of the same wake
-// generation; a client that leaves only stops waiting, it never cancels the
+// that join it) merely wait on the shared completion channel of the same wake;
+// a client that leaves only stops waiting, it never cancels the
 // wake.
 func (p *ProxyService) wakeAndWait(ctx context.Context, machine *Machine) error {
 	var info *wakeInfo
@@ -1443,53 +1440,50 @@ func (p *ProxyService) wakeAndWait(ctx context.Context, machine *Machine) error 
 	if machine.IsWaking {
 		info = machine.wake
 		machine.mu.Unlock()
-		p.logger.Info("Machine %s wake already in progress, joining existing wait (gen=%d)",
-			machine.Name, info.gen)
+		p.logger.Info("Machine %s wake already in progress, joining existing wait",
+			machine.Name)
 	} else {
-		machine.wakeGen++
 		machine.IsWaking = true
 		machine.LastActivity = p.clock.Now()
 		machine.wolFailures = nil
-		info = &wakeInfo{gen: machine.wakeGen, done: make(chan struct{})}
+		info = &wakeInfo{done: make(chan struct{})}
 		machine.wake = info
 		machine.mu.Unlock()
 
-		p.logger.Info("Machine %s is down, starting wake (gen=%d)", machine.Name, info.gen)
+		p.logger.Info("Machine %s is down, starting wake", machine.Name)
 		go p.runWake(machine, info)
 	}
 	return p.joinWake(ctx, machine, info)
 }
 
 // runWake performs the actual wake (health check first, then WOL bursts and
-// health polling) for one generation, fully detached from any request context.
+// health polling), fully detached from any request context.
 // Clients routinely time out long before a machine can boot, so the wake must
 // outlive them: it runs on a fresh background context bounded only by the
 // (per-machine) wake timeout, and it always reaches finishWake, which releases
 // every waiter and clears IsWaking. waitForWake owns all packet sending, and
 // sends none at all if the machine turns out to be up already.
 func (p *ProxyService) runWake(machine *Machine, info *wakeInfo) {
-	p.logger.Info("WOL wake started for %s (gen=%d)", machine.Name, info.gen)
+	p.logger.Info("WOL wake started for %s", machine.Name)
 
 	wakeCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	p.finishWake(machine, info, p.waitForWake(wakeCtx, machine, info.gen))
+	p.finishWake(machine, info, p.waitForWake(wakeCtx, machine))
 }
 
-// finishWake publishes the outcome of a wake generation, clears IsWaking and
-// releases every waiter in one critical section, so no new wake generation
-// can start in between the state update and the close of done: joiners that
-// wake up on done always observe the result of the generation they joined.
+// finishWake publishes the outcome of a wake, clears IsWaking and releases
+// every waiter in one critical section, so no new wake can start in between
+// the state update and the close of done: joiners that wake up on done always
+// observe the result of the wake they joined.
 func (p *ProxyService) finishWake(machine *Machine, info *wakeInfo, err error) {
 	machine.mu.Lock()
-	if machine.wakeGen == info.gen {
-		machine.IsWaking = false
-	}
+	machine.IsWaking = false
 	info.err = err
 	machine.mu.Unlock()
 	close(info.done)
 }
 
-// joinWake makes a request wait for one wake generation to finish, bounded by
+// joinWake makes a request wait for one wake to finish, bounded by
 // the request's ctx. A result of ctx.Err() only means "this client stopped
 // waiting"; the wake itself keeps running (runWake is detached from the
 // request), so the machine is still confirmed even if every client gave up.
@@ -1502,7 +1496,7 @@ func (p *ProxyService) joinWake(ctx context.Context, machine *Machine, info *wak
 	case <-info.done:
 		// finishWake published info.err in the same critical section that
 		// cleared IsWaking, before closing done: it always describes this
-		// generation, even if a new wake has already started meanwhile. The
+		// wake, even if a new wake has already started meanwhile. The
 		// health cache must not second-guess that result - a background check
 		// flipping IsHealthy after the wake ended would otherwise turn the
 		// outcome this caller joined into something else.
@@ -1603,7 +1597,7 @@ func (p *ProxyService) reportWOLFailure(machine *Machine, iface WOLInterface, er
 // on a context that expires with that budget, no burst starts once the budget
 // is spent, and a quiet period that would run past the deadline is cut short
 // once, so a check can still land in time.
-func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGen int) error {
+func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine) error {
 	wakeTimeout := p.config.Timeout
 	if machine.Config.WakeTimeout > 0 {
 		wakeTimeout = machine.Config.WakeTimeout
@@ -1645,8 +1639,8 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGe
 			machine.LastCheck = p.clock.Now()
 			machine.mu.Unlock()
 
-			p.logger.Info("Machine %s answers a health check before any WOL was sent, no wake needed (gen=%d)",
-				machine.Name, wakeGen)
+			p.logger.Info("Machine %s answers a health check before any WOL was sent, no wake needed",
+				machine.Name)
 			return nil
 		}
 	}
@@ -1757,7 +1751,7 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGe
 			machine.mu.Unlock()
 
 			// The machine answered, but if the budget ran out first this
-			// generation still ends in timeout - the budget is what waiters
+			// wake still ends in timeout - the budget is what waiters
 			// were promised. The refreshed cache serves the next request.
 			select {
 			case <-timeout:
@@ -1767,8 +1761,8 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine, wakeGe
 			}
 
 			wakeDuration := p.clock.Now().Sub(wakeStartTime)
-			p.logger.Info("Machine %s woke up after %v (gen=%d)",
-				machine.Name, wakeDuration, wakeGen)
+			p.logger.Info("Machine %s woke up after %v",
+				machine.Name, wakeDuration)
 			return nil
 		}
 

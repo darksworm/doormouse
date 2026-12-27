@@ -2993,7 +2993,7 @@ func TestWaitForWake_ContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // already cancelled
 
-	err := tp.svc.waitForWake(ctx, tp.machine, 0)
+	err := tp.svc.waitForWake(ctx, tp.machine)
 	if err != context.Canceled {
 		t.Fatalf("expected context.Canceled from a cancelled context, got: %v", err)
 	}
@@ -3011,7 +3011,7 @@ func TestWaitForWake_Success(t *testing.T) {
 
 	result := make(chan error, 1)
 	go func() {
-		result <- tp.svc.waitForWake(context.Background(), tp.machine, 0)
+		result <- tp.svc.waitForWake(context.Background(), tp.machine)
 	}()
 
 	// The burst sends its first packet, then registers a 500ms timer before
@@ -3061,7 +3061,7 @@ func TestWaitForWake_HealthyMachineSkipsBursts(t *testing.T) {
 	tp.machine.LastCheck = tp.clock.Now().Add(-time.Minute) // long stale
 	tp.machine.mu.Unlock()
 
-	if err := tp.svc.waitForWake(context.Background(), tp.machine, 1); err != nil {
+	if err := tp.svc.waitForWake(context.Background(), tp.machine); err != nil {
 		t.Fatalf("waitForWake = %v, want nil for a machine that answers the pre-wake check", err)
 	}
 	if n := tp.wol.callCount(); n != 0 {
@@ -3088,7 +3088,7 @@ func TestWaitForWake_Timeout(t *testing.T) {
 
 	result := make(chan error, 1)
 	go func() {
-		result <- tp.svc.waitForWake(context.Background(), tp.machine, 0)
+		result <- tp.svc.waitForWake(context.Background(), tp.machine)
 	}()
 
 	tp.clock.BlockUntil(2)
@@ -3175,7 +3175,7 @@ func TestSendWOL_UnreachableInterfaceIsLoggedOncePerWake(t *testing.T) {
 func TestWakeAndWait_ReportsAnUnreachableInterfaceAgainOnTheNextWake(t *testing.T) {
 	// "Once" is per wake: a later wake is a new event, and the interface may have
 	// been fixed and broken again in between. The wake is detached from the
-	// request, so each generation is run out with the fake clock instead of
+	// request, so each wake is run out with the fake clock instead of
 	// being cut short by a client that leaves.
 	tp := newTestProxy(t, nil)
 	giveSecondInterface(tp)
@@ -3183,7 +3183,7 @@ func TestWakeAndWait_ReportsAnUnreachableInterfaceAgainOnTheNextWake(t *testing.
 	tp.wol.errFor = map[string]error{"AA:BB:CC:DD:EE:FF": fmt.Errorf("network is unreachable")}
 	logger := &recordingLogger{}
 	tp.svc.logger = logger
-	// A short wake timeout keeps each generation short. The wireless interface
+	// A short wake timeout keeps each wake short. The wireless interface
 	// still sends, so the first burst is not a fail-fast and the wake runs to
 	// its timeout.
 	tp.machine.Config.WakeTimeout = 2 * time.Second
@@ -3278,7 +3278,7 @@ func TestWaitForWake_RetransmitsToEveryInterface(t *testing.T) {
 
 	result := make(chan error, 1)
 	go func() {
-		result <- tp.svc.waitForWake(context.Background(), tp.machine, 0)
+		result <- tp.svc.waitForWake(context.Background(), tp.machine)
 	}()
 
 	// The wake registers its timeout and the first burst interval; the burst
@@ -3307,7 +3307,7 @@ func TestWaitForWake_WOLRetransmission(t *testing.T) {
 
 	result := make(chan error, 1)
 	go func() {
-		result <- tp.svc.waitForWake(context.Background(), tp.machine, 0)
+		result <- tp.svc.waitForWake(context.Background(), tp.machine)
 	}()
 
 	// First burst: 3 packets, 500ms apart.
@@ -3342,7 +3342,7 @@ func TestWaitForWake_BurstCountAtRuntime(t *testing.T) {
 	tp.machine.Config.WolBurstCount = 5
 
 	result := make(chan error, 1)
-	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine) }()
 
 	// The pre-wake check fails and the first packet goes out immediately;
 	// every later packet needs one 500ms timer.
@@ -3375,7 +3375,7 @@ func TestWaitForWake_LaterBurstFailureKeepsWakeGoing(t *testing.T) {
 	tp.health.setResult(false)
 
 	result := make(chan error, 1)
-	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine) }()
 
 	// The first burst is delivered.
 	waitFor(t, 5*time.Second, "the pre-wake health check", func() bool {
@@ -3434,7 +3434,7 @@ func TestWaitForWake_CheckLandsRightAfterBurstWhenQuietPeriodDoesNotFit(t *testi
 	tp.svc.config.StartupTime = 4200 * time.Millisecond
 
 	result := make(chan error, 1)
-	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine) }()
 
 	waitFor(t, 5*time.Second, "the pre-wake health check", func() bool {
 		return tp.health.checks() == 1
@@ -3476,7 +3476,7 @@ func TestWaitForWake_SkippedWaitDoesNotBecomeASpin(t *testing.T) {
 	tp.machine.Config.WakeTimeout = 10 * time.Second
 
 	result := make(chan error, 1)
-	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine) }()
 
 	// One packet per burst and no interval timers: the startup wait is zero
 	// and the hour-long interval no longer fits the budget, so a check lands
@@ -3507,7 +3507,7 @@ func TestWaitForWake_BurstCountClampedAtRuntime(t *testing.T) {
 	tp.machine.Config.WakeTimeout = 10 * time.Second
 
 	result := make(chan error, 1)
-	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine) }()
 
 	waitFor(t, 5*time.Second, "the pre-wake health check", func() bool {
 		return tp.health.checks() == 1
@@ -3552,7 +3552,7 @@ func TestWaitForWake_BlockedProbeEndsAtDeadline(t *testing.T) {
 	tp.svc.healthChecker = &hangingHealthChecker{mockHealthChecker: tp.health}
 
 	result := make(chan error, 1)
-	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine) }()
 
 	// The pre-wake probe is capped at 4s - 1s burst - 2s reserve = 1s and
 	// gives up when its context expires; the burst then goes out on schedule.
@@ -4460,7 +4460,7 @@ func TestRealClock_ProvidesWorkingTimeSources(t *testing.T) {
 }
 
 // TestWakeAndWait_ConcurrentRequests_JoinSingleWake checks that requests
-// arriving while a wake is in flight join that generation instead of starting
+// arriving while a wake is in flight join that wake instead of starting
 // another one, so a burst of clients sends one set of magic packets.
 func TestWakeAndWait_ConcurrentRequests_JoinSingleWake(t *testing.T) {
 	tp := newTestProxy(t, nil)
@@ -4478,7 +4478,7 @@ func TestWakeAndWait_ConcurrentRequests_JoinSingleWake(t *testing.T) {
 
 	second := make(chan error, 1)
 	go func() { second <- tp.svc.wakeAndWait(ctx, tp.machine) }()
-	// The joiner's own log line proves it captured the in-flight generation
+	// The joiner's own log line proves it captured the in-flight wake
 	// before the test drives the wake to completion - no sleeping involved.
 	joinLogger.awaitJoin(t)
 
@@ -4514,7 +4514,7 @@ func TestWakeAndWait_ConcurrentRequests_JoinSingleWake(t *testing.T) {
 }
 
 // TestWakeAndWait_FailedPollCycle_KeepsWakeHeld checks that a wake which has
-// not finished keeps its generation held: later requests join it rather than
+// not finished keeps holding the machine: later requests join it rather than
 // firing a parallel burst.
 func TestWakeAndWait_FailedPollCycle_KeepsWakeHeld(t *testing.T) {
 	tp := newTestProxy(t, nil)
@@ -4818,7 +4818,7 @@ func TestPerMachineWakeTimeoutHonoredAndRetryable(t *testing.T) {
 	}
 
 	// The failed wake released the machine: a later request starts a fresh one
-	// instead of joining a dead generation.
+	// instead of joining a dead wake.
 	second := make(chan error, 1)
 	go func() { second <- tp.svc.wakeAndWait(ctx, tp.machine) }()
 	tp.clock.BlockUntil(6) // new wake's timeout + first burst timer
@@ -4901,7 +4901,7 @@ func TestWakeFixedCheckInterval(t *testing.T) {
 	tp.machine.Config.WakeHealthCheckInterval = 1 * time.Second
 
 	result := make(chan error, 1)
-	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine) }()
 
 	// The check that runs before any packet is sent, and fails: the machine
 	// really is down, so the burst path is what follows.
@@ -4960,7 +4960,7 @@ func TestWakeAdaptiveCheckInterval(t *testing.T) {
 	tp.machine.Config.WakeTimeout = 10 * time.Minute
 
 	result := make(chan error, 1)
-	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine, 0) }()
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine) }()
 
 	// The pre-wake check fails and the first burst runs its course (packets at
 	// t, t+0.5s, t+1s); the 8s wait is then registered. Every cycle re-sends
