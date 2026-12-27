@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.2.1](https://github.com/darksworm/doormouse/compare/v2.2.0...v2.2.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* idle shutdown, SSH time limit, backend connections and inactivity_threshold ([#58](https://github.com/darksworm/doormouse/issues/58)) ([f84b549](https://github.com/darksworm/doormouse/commit/f84b549b4911d9fabf659a2ce03297691901c118))
+* keep a machine that was switched on by hand awake for the full threshold ([#65](https://github.com/darksworm/doormouse/issues/65)) ([945c7f1](https://github.com/darksworm/doormouse/commit/945c7f1694b743fdaa6445f58b6d8f7c457199bc))
+* pass each path on as the client sent it ([#64](https://github.com/darksworm/doormouse/issues/64)) ([3887942](https://github.com/darksworm/doormouse/commit/38879426837f614fac405d3e29d86b028015c687))
+* report unusable settings at startup, match hostnames in any case ([#66](https://github.com/darksworm/doormouse/issues/66)) ([e89ff7c](https://github.com/darksworm/doormouse/commit/e89ff7c8f10c3439140d953118f397e1cdf57ef5))
+
 ## [2.2.0](https://github.com/darksworm/doormouse/compare/v2.1.0...v2.2.0) (2026-11-11)
 
 
