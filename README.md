@@ -605,12 +605,22 @@ than starting and misbehaving later. It rejects:
   up only when the machine fails to wake.
 - **A machine with both `mac_address` and `[[machines.interfaces]]`**, or an
   interface with no `mac_address` or no `broadcast_ip` to use.
+- **A `poll_interval` or `health_check_interval` of 0 or less.** doormouse would
+  crash on it, for `poll_interval` only at the first wake.
 - **Any unrecognised key.** Typos used to decode silently to a zero value, which
   is the usual route to a missing health check.
 
 > [!CAUTION]
 > The last rule can break an upgrade. A config carrying a key from an older
 > version will now fail to start. Read the error, drop the key, restart.
+
+Some faults stop only the waking or the shutdown of one machine. For these,
+doormouse starts and logs an error with the name of the machine and the setting:
+
+- A `mac_address` without a `broadcast_ip`.
+- An `inactivity_threshold` without a complete shutdown method.
+- An `ssh_host` that is not `host:port`.
+- A `shutdown_http_url` that does not start with `http://` or `https://`.
 
 ## Signals
 
