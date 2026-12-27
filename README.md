@@ -312,6 +312,11 @@ doormouse suspends a machine when both conditions hold:
 The second condition matters. An `ssh` session is idle by nature, and a large
 upload can outlast the threshold. Neither should be cut off mid-flight.
 
+The idle time starts again when a health check succeeds after a failed one, so a
+machine you switch on by hand stays up for the full threshold. The exception is a
+machine that goes off and on again between two health checks: no check fails, so
+doormouse can suspend it again early.
+
 A raw TCP client can disconnect while its destination keeps the connection open.
 On Linux, doormouse notices this within a few minutes and stops counting the
 connection. On other systems it counts until the destination closes it.
