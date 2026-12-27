@@ -94,6 +94,9 @@ func TestIdleShutdown_FailedCheckOnAMachineInUseOnlyRestartsItsIdleTime(t *testi
 	rig.clock.Advance(2 * idleThreshold)
 	rig.checkHealth(false)
 	rig.checkHealth(true)
+	if got, want := rig.machine.LastActivity, rig.clock.Now(); !got.Equal(want) {
+		t.Fatalf("idle time starts at %v, want %v", got, want)
+	}
 	rig.mustHaveShutDown(0, "a connection is open")
 	if got := rig.machine.openConnections(); got != 1 {
 		t.Fatalf("open connections = %d, want 1", got)
