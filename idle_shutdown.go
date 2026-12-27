@@ -33,8 +33,7 @@ func (p *ProxyService) shutdownMachine(machineName string) error {
 }
 
 func hasShutdownMethod(cfg *MachineConfig) bool {
-	hasSSH := cfg.SSHHost != "" && cfg.SSHUser != "" && cfg.SSHKeyPath != "" && cfg.ShutdownCommand != ""
-	return hasSSH || cfg.ShutdownHTTPUrl != ""
+	return cfg.ShutdownHTTPUrl != "" || len(missingSSHSettings(cfg)) == 0
 }
 
 func (p *ProxyService) sendShutdown(machineName string, cfg *MachineConfig) error {

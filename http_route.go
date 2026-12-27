@@ -138,5 +138,17 @@ func (p *ProxyService) routeForRequest(r *http.Request) *Route {
 		host = host[:colonIndex]
 	}
 
-	return p.config.RoutesByHostname[host]
+	if route, exact := p.config.RoutesByHostname[host]; exact {
+		return route
+	}
+	return p.firstRouteForHostnameInAnyCase(host)
+}
+
+func (p *ProxyService) firstRouteForHostnameInAnyCase(host string) *Route {
+	for _, route := range p.config.Routes {
+		if !route.IsTCP() && strings.EqualFold(route.Hostname, host) {
+			return route
+		}
+	}
+	return nil
 }

@@ -606,12 +606,12 @@ func LoadConfig(filename string, clock Clock) (*ProxyConfig, error) {
 		return nil, fmt.Errorf("invalid server_idle_timeout: %w", err)
 	}
 
-	pollInterval, err := time.ParseDuration(config.PollInterval)
+	pollInterval, err := parsePositiveDuration(config.PollInterval)
 	if err != nil {
 		return nil, fmt.Errorf("invalid poll_interval: %w", err)
 	}
 
-	healthCheckInterval, err := time.ParseDuration(config.HealthCheckInterval)
+	healthCheckInterval, err := parsePositiveDuration(config.HealthCheckInterval)
 	if err != nil {
 		return nil, fmt.Errorf("invalid health_check_interval: %w", err)
 	}

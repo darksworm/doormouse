@@ -66,6 +66,7 @@ func main() {
 	}
 
 	warnUnreadableSSHKeys(config, logger)
+	logUnusableSettings(config, logger)
 
 	proxy := wireProxyService(config, logger, clock)
 
