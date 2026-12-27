@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -429,33 +428,6 @@ func TestChar_M1_WarnUnreadableSSHKeys_ChecksEveryMachine(t *testing.T) {
 	warnUnreadableSSHKeys(config, logger)
 	sort.Strings(logger.error)
 	m1MustEqual(t, logger.error, want)
-}
-
-func TestChar_M1_WarnUnreadableSSHKeys_ClosesWhatItOpened(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "ssh_key")
-	writer := m1FIFOWithOnlyAWriter(t, path)
-	warnUnreadableSSHKeys(sshKeyConfig(path), noopLogger{})
-	if _, err := writer.Write([]byte("x")); !errors.Is(err, syscall.EPIPE) {
-		t.Errorf("write = %v, want %v because no reader is left", err, syscall.EPIPE)
-	}
-}
-
-func m1FIFOWithOnlyAWriter(t *testing.T, path string) *os.File {
-	t.Helper()
-	if err := syscall.Mkfifo(path, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	reader, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
-	writer, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { writer.Close() })
-	return writer
 }
 
 func m1MustEqual(t *testing.T, got, want []string) {

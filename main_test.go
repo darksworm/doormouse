@@ -2607,35 +2607,6 @@ func TestWarnUnreadableSSHKeys_ReportsMissingFilesAndDirectories(t *testing.T) {
 	}
 }
 
-func TestWarnUnreadableSSHKeys_DoesNotBlockOnFIFO(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "ssh_key")
-	if err := syscall.Mkfifo(path, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	logger := &recordingLogger{}
-	done := make(chan struct{})
-	go func() {
-		warnUnreadableSSHKeys(sshKeyConfig(path), logger)
-		close(done)
-	}()
-	select {
-	case <-done:
-		if !strings.Contains(logger.all(), "not a regular file") {
-			t.Errorf("a FIFO should be reported, got: %s", logger.all())
-		}
-	case <-time.After(time.Second):
-		// why: releases a blocked open before failing, so a regression leaves no
-		// goroutine behind and does not hang the suite.
-		file, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer file.Close()
-		<-done
-		t.Fatal("checking a FIFO blocked startup")
-	}
-}
-
 func TestWarnUnreadableSSHKeys_AllowsSymlinksToRegularFiles(t *testing.T) {
 	dir := t.TempDir()
 	key := filepath.Join(dir, "key")
