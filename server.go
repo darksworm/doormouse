@@ -104,12 +104,9 @@ func (p *ProxyService) bindAndServeHTTP(ctx context.Context, servers *serverGrou
 }
 
 func (p *ProxyService) newHTTPServer() *http.Server {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", p.handleRequest)
-
 	return &http.Server{
 		Addr:              p.config.Port,
-		Handler:           mux,
+		Handler:           http.HandlerFunc(p.handleRequest),
 		ReadTimeout:       p.config.ServerReadTimeout,
 		WriteTimeout:      p.config.ServerWriteTimeout,
 		IdleTimeout:       p.config.ServerIdleTimeout,
