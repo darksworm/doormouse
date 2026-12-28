@@ -24,7 +24,10 @@ func (p *ProxyService) proxyRequest(w http.ResponseWriter, r *http.Request, rout
 		return
 	}
 
-	transport := p.newBackendTransport()
+	p.forward(w, r, route, targetURL, p.newBackendTransport())
+}
+
+func (p *ProxyService) forward(w http.ResponseWriter, r *http.Request, route *Route, targetURL *url.URL, transport *http.Transport) {
 	defer transport.CloseIdleConnections()
 
 	proxy := p.newRouteProxy(route, targetURL)
@@ -68,7 +71,7 @@ func (p *ProxyService) newBackendTransport() *http.Transport {
 		}).DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
-		IdleConnTimeout:       120 * time.Second,
+		IdleConnTimeout:       time.Second,
 		TLSHandshakeTimeout:   20 * time.Second,
 		ExpectContinueTimeout: 5 * time.Second,
 		MaxIdleConnsPerHost:   10,
