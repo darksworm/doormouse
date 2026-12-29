@@ -2915,6 +2915,42 @@ func TestEndpointHealthChecker_Check_ConnectionRefused(t *testing.T) {
 	}
 }
 
+// TestEndpointHealthChecker_WakeFailuresAreNotLogged pins the quiet-wake-log
+// contract on the checker side: a failed check during a wake stays out of the
+// log - the wake reports its totals once, when it ends - while the same
+// failure from any other source is still reported.
+func TestEndpointHealthChecker_WakeFailuresAreNotLogged(t *testing.T) {
+	logger := &recordingLogger{}
+	hc := NewEndpointHealthChecker(logger, RealClock{})
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(500)
+	}))
+	defer backend.Close()
+
+	if hc.Check(context.Background(), backend.URL+"/health", "", "wake") {
+		t.Error("expected the check to fail against a 500 backend")
+	}
+	if got := logger.all(); got != "" {
+		t.Errorf("a failed wake check logged %q, want silence", got)
+	}
+
+	if hc.Check(context.Background(), backend.URL+"/health", "", "background") {
+		t.Error("expected the check to fail against a 500 backend")
+	}
+	if got := logger.all(); !strings.Contains(got, "Health check (background) failed") {
+		t.Errorf("a failed background check should still be logged, got: %q", got)
+	}
+
+	// The TCP path gates the same way.
+	if hc.Check(context.Background(), "tcp://127.0.0.1:19998", "", "wake") {
+		t.Error("expected the TCP check to fail against a closed port")
+	}
+	if got := logger.all(); strings.Contains(got, "127.0.0.1:19998") {
+		t.Errorf("a failed wake TCP check logged, want silence: %q", got)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Goroutine-driven unit tests (ManualClock + BlockUntil)
 // ---------------------------------------------------------------------------
@@ -3047,6 +3083,50 @@ func TestWaitForWake_Success(t *testing.T) {
 	}
 	if !tp.machine.LastCheck.Equal(tp.clock.Now()) {
 		t.Errorf("expected LastCheck primed to %v, got %v", tp.clock.Now(), tp.machine.LastCheck)
+	}
+}
+
+// TestWaitForWake_LogsOneSummaryLine pins the quiet-wake-log contract: a
+// successful wake logs exactly one line about itself - the duration and the
+// totals - and no line per packet sent and no line per failed check.
+func TestWaitForWake_LogsOneSummaryLine(t *testing.T) {
+	tp := newTestProxy(t, nil)
+	tp.health.setResult(false)
+	logger := &recordingLogger{}
+	tp.svc.logger = logger
+
+	result := make(chan error, 1)
+	go func() {
+		result <- tp.svc.waitForWake(context.Background(), tp.machine)
+	}()
+
+	// Same drive as TestWaitForWake_Success: one burst of three, the startup
+	// wait, then the machine answers the next check.
+	tp.clock.BlockUntil(2)
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.clock.BlockUntil(3)
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.clock.BlockUntil(4)
+	tp.health.setResult(true)
+	tp.clock.Advance(tp.svc.config.StartupTime)
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("expected nil error on wake success, got: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("test timed out waiting for waitForWake to return")
+	}
+
+	logged := logger.all()
+	// One pre-wake check and the confirming one; three packets in the burst.
+	if !strings.Contains(logged, "woke up after") ||
+		!strings.Contains(logged, "(2 health checks, 3 WOL packets)") {
+		t.Errorf("wake did not log its one summary line with the totals:\n%s", logged)
+	}
+	if strings.Contains(logged, "Sent WOL burst packet") || strings.Contains(logged, "WOL packet sent") {
+		t.Errorf("wake logged per-packet lines, want only the summary:\n%s", logged)
 	}
 }
 

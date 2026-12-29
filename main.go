@@ -368,13 +368,24 @@ func (h *EndpointHealthChecker) Check(ctx context.Context, endpoint, host, sourc
 	return h.checkHTTP(ctx, endpoint, host, source)
 }
 
+// logCheckFailure reports a failed health check, except during a wake: a
+// machine that is still booting fails checks by design, and the wake reports
+// what it did once - in the line it logs when it ends - so a line per failed
+// check would only be noise.
+func (h *EndpointHealthChecker) logCheckFailure(source, format string, args ...interface{}) {
+	if source == "wake" {
+		return
+	}
+	h.logger.Info(format, args...)
+}
+
 // checkTCP reports liveness by opening and immediately closing a connection. For
 // anything that is not an HTTP server — sshd being the motivating case — accepting
 // a connection is the only readiness signal there is.
 func (h *EndpointHealthChecker) checkTCP(ctx context.Context, address string, source string) bool {
 	conn, err := h.dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
-		h.logger.Info("Health check (%s) failed for %s%s: %v", source, tcpScheme, address, err)
+		h.logCheckFailure(source, "Health check (%s) failed for %s%s: %v", source, tcpScheme, address, err)
 		return false
 	}
 	conn.Close()
@@ -384,7 +395,7 @@ func (h *EndpointHealthChecker) checkTCP(ctx context.Context, address string, so
 func (h *EndpointHealthChecker) checkHTTP(ctx context.Context, endpoint, host, source string) bool {
 	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	if err != nil {
-		h.logger.Info("Health check (%s) failed for %s: %v", source, endpoint, err)
+		h.logCheckFailure(source, "Health check (%s) failed for %s: %v", source, endpoint, err)
 		return false
 	}
 	// Empty leaves the URL's own host, which is what net/http sends by default.
@@ -392,13 +403,13 @@ func (h *EndpointHealthChecker) checkHTTP(ctx context.Context, endpoint, host, s
 
 	resp, err := h.client.Do(req)
 	if err != nil {
-		h.logger.Info("Health check (%s) failed for %s: %v", source, endpoint, err)
+		h.logCheckFailure(source, "Health check (%s) failed for %s: %v", source, endpoint, err)
 		return false
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		h.logger.Info("Health check (%s) failed for %s: status %d", source, endpoint, resp.StatusCode)
+		h.logCheckFailure(source, "Health check (%s) failed for %s: status %d", source, endpoint, resp.StatusCode)
 		return false
 	}
 
@@ -538,13 +549,13 @@ func (h *EndpointHealthChecker) markInitialCheckDone(name string) {
 	h.initialCheckDone[name] = true
 }
 
-// Wake-on-LAN sender implementation
-type UDPWOLSender struct {
-	logger Logger
-}
+// Wake-on-LAN sender implementation. The sender stays out of the log: the
+// wake counts its packets and reports them once, in the line it logs when
+// it ends, so a line per packet would only be noise.
+type UDPWOLSender struct{}
 
-func NewUDPWOLSender(logger Logger) *UDPWOLSender {
-	return &UDPWOLSender{logger: logger}
+func NewUDPWOLSender() *UDPWOLSender {
+	return &UDPWOLSender{}
 }
 
 // SSH command executor implementation
@@ -631,7 +642,8 @@ func (w *UDPWOLSender) SendWOL(ctx context.Context, macAddr, broadcastIP string,
 		return fmt.Errorf("failed to send WOL packet: %w", err)
 	}
 
-	w.logger.Info("WOL packet sent to %s via %s:%d", macAddr, broadcastIP, port)
+	// No per-packet log line: the wake reports its packets once, in the line
+	// it logs when it ends.
 	return nil
 }
 
@@ -1597,6 +1609,13 @@ func (p *ProxyService) reportWOLFailure(machine *Machine, iface WOLInterface, er
 // on a context that expires with that budget, no burst starts once the budget
 // is spent, and a quiet period that would run past the deadline is cut short
 // once, so a check can still land in time.
+//
+// The wake logs one line when it ends: the success line above carries the
+// duration and the totals, and a timeout carries them in its error - the wake
+// is detached from the request, so that error is its only report. Individual
+// packet sends and failed checks stay out of the log: a machine that is still
+// booting fails checks by design, and the totals say everything the operator
+// needs to know.
 func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine) error {
 	wakeTimeout := p.config.Timeout
 	if machine.Config.WakeTimeout > 0 {
@@ -1610,6 +1629,16 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine) error 
 
 	burstCount := effectiveBurstCount(machine)
 	burstInterval := wolBurstInterval
+
+	// What the wake did, reported once when it ends. A cold wake against a
+	// sleeping host fails health checks and re-sends packets by design; a log
+	// line per event would be noise, so the wake counts and its end-of-wake
+	// report carries the totals.
+	checksRun, packetsSent := 0, 0
+	timeoutErr := func() error {
+		return fmt.Errorf("timeout waiting for %s to wake up after %v (%d health checks, %d WOL packets)",
+			machine.Name, wakeTimeout, checksRun, packetsSent)
+	}
 
 	// Probes and sends run on a context that dies with the wake budget,
 	// detached from any client: a probe still running when the budget runs out
@@ -1631,6 +1660,7 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine) error 
 	// for that skips the check and goes straight to packets.
 	if preBudget := wakeTimeout - initialBurstDuration(machine) - wakeCheckReserve; preBudget > 0 {
 		preCtx, cancelPre := context.WithTimeout(deadlineCtx, preBudget)
+		checksRun++
 		up := p.healthChecker.Check(preCtx, machine.Config.HealthCheck, "", "wake")
 		cancelPre()
 		if up {
@@ -1667,16 +1697,14 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine) error 
 					i+1, burstCount, machine.Name, err)
 			} else {
 				sent++
-				p.logger.Info("Sent WOL burst packet %d/%d to %s",
-					i+1, burstCount, machine.Name)
+				packetsSent++
 			}
 			if i < burstCount-1 {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-timeout:
-					return fmt.Errorf("timeout waiting for %s to wake up after %v",
-						machine.Name, wakeTimeout)
+					return timeoutErr()
 				case <-p.clock.After(burstInterval):
 				}
 			}
@@ -1700,8 +1728,7 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine) error 
 		// budget only delays the timeout.
 		select {
 		case <-timeout:
-			return fmt.Errorf("timeout waiting for %s to wake up after %v",
-				machine.Name, wakeTimeout)
+			return timeoutErr()
 		default:
 		}
 
@@ -1729,8 +1756,7 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine) error 
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-timeout:
-				return fmt.Errorf("timeout waiting for %s to wake up after %v",
-					machine.Name, wakeTimeout)
+				return timeoutErr()
 			case <-p.clock.After(wait):
 			}
 		} else {
@@ -1738,12 +1764,12 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine) error 
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-timeout:
-				return fmt.Errorf("timeout waiting for %s to wake up after %v",
-					machine.Name, wakeTimeout)
+				return timeoutErr()
 			default:
 			}
 		}
 
+		checksRun++
 		if p.healthChecker.Check(deadlineCtx, machine.Config.HealthCheck, "", "wake") {
 			machine.mu.Lock()
 			machine.IsHealthy = true
@@ -1755,14 +1781,13 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine) error 
 			// were promised. The refreshed cache serves the next request.
 			select {
 			case <-timeout:
-				return fmt.Errorf("timeout waiting for %s to wake up after %v",
-					machine.Name, wakeTimeout)
+				return timeoutErr()
 			default:
 			}
 
 			wakeDuration := p.clock.Now().Sub(wakeStartTime)
-			p.logger.Info("Machine %s woke up after %v",
-				machine.Name, wakeDuration)
+			p.logger.Info("Machine %s woke up after %v (%d health checks, %d WOL packets)",
+				machine.Name, wakeDuration, checksRun, packetsSent)
 			return nil
 		}
 
@@ -2665,7 +2690,7 @@ func main() {
 
 	// Initialize dependencies
 	healthChecker := NewEndpointHealthChecker(logger, clock)
-	wolSender := NewUDPWOLSender(logger)
+	wolSender := NewUDPWOLSender()
 	sshExecutor := NewDefaultSSHExecutor(logger)
 
 	// Create proxy service
