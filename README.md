@@ -323,9 +323,11 @@ runs each wake as one background operation per machine:
   With `startup_time = "30s"` and `wake_health_check_interval = "2s"` the
   first check waits 30s and every later one waits 2s.
 - The whole wake is bounded by `wake_timeout` (default: the global `timeout`),
-  independent of any client's deadline. Health probes die with that budget, no
-  burst starts once it is spent, and a quiet period that would run past the
-  deadline is cut short once, so a check can still land in time.
+  independent of any client's deadline. Health probes die with that budget and
+  are each capped at 2s, so a host that drops probes fails a check fast
+  instead of stalling the cycle; no burst starts once the budget is spent, and
+  a quiet period that would run past the deadline is cut short once, so a
+  check can still land in time.
 - The wake is owned by the proxy, not by the request that triggered it: clients
   that time out or disconnect stop waiting, but the wake keeps running, the
   machine still gets confirmed, and later requests join the in-flight wake

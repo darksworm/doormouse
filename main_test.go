@@ -3622,6 +3622,76 @@ func (h *hangingHealthChecker) Check(ctx context.Context, _, _ string, _ string)
 	return false
 }
 
+// deadlineRecordingHealthChecker records the remaining lifetime of the context
+// each check runs under, so a test can pin the deadline a check was given.
+type deadlineRecordingHealthChecker struct {
+	*mockHealthChecker
+	mu        sync.Mutex
+	deadlines []time.Duration
+}
+
+func (h *deadlineRecordingHealthChecker) Check(ctx context.Context, endpoint, host, source string) bool {
+	if d, ok := ctx.Deadline(); ok {
+		h.mu.Lock()
+		h.deadlines = append(h.deadlines, time.Until(d))
+		h.mu.Unlock()
+	}
+	return h.mockHealthChecker.Check(ctx, endpoint, host, source)
+}
+
+func (h *deadlineRecordingHealthChecker) recorded() []time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]time.Duration(nil), h.deadlines...)
+}
+
+// TestWaitForWake_ChecksCarryAShortDeadline pins the short timeout wake checks
+// run under: every probe a wake issues is capped at wakeCheckTimeout, well
+// below the wake budget and healthCheckTimeout, so a host that drops probes
+// fails a check fast instead of stalling the cycle.
+func TestWaitForWake_ChecksCarryAShortDeadline(t *testing.T) {
+	tp := newTestProxy(t, nil)
+	tp.health.setResult(false)
+	// A budget far above the cap, so an uncapped check would show through.
+	tp.machine.Config.WakeTimeout = 30 * time.Second
+	rec := &deadlineRecordingHealthChecker{mockHealthChecker: tp.health}
+	tp.svc.healthChecker = rec
+
+	result := make(chan error, 1)
+	go func() { result <- tp.svc.waitForWake(context.Background(), tp.machine) }()
+
+	// Drive one full cycle: pre-wake probe, burst, quiet period, in-loop check.
+	waitFor(t, 5*time.Second, "the pre-wake health check", func() bool {
+		return tp.health.checks() == 1
+	})
+	tp.clock.BlockUntil(2)
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.clock.BlockUntil(3)
+	tp.clock.Advance(500 * time.Millisecond)
+	tp.clock.BlockUntil(4) // burst done; the startup wait
+	tp.clock.Advance(tp.svc.config.StartupTime)
+	waitFor(t, 5*time.Second, "the first in-loop check", func() bool {
+		return tp.health.checks() == 2
+	})
+
+	got := rec.recorded()
+	if len(got) < 2 {
+		t.Fatalf("recorded %d check deadlines, want at least 2 (pre-wake + in-loop)", len(got))
+	}
+	for i, d := range got {
+		if d > wakeCheckTimeout {
+			t.Errorf("check %d ran under a %v deadline, over the %v wake cap",
+				i+1, d.Round(time.Millisecond), wakeCheckTimeout)
+		}
+	}
+
+	// Let the wake run to its timeout so the goroutine exits cleanly.
+	tp.clock.Advance(30*time.Second + time.Millisecond)
+	if err := <-result; err == nil {
+		t.Error("expected timeout error")
+	}
+}
+
 // TestWaitForWake_BlockedProbeEndsAtDeadline checks that a health check which
 // never answers cannot run the wake past its budget: the deadline context
 // cancels it and the wake ends in a timeout error. The pre-wake probe is
@@ -3643,8 +3713,9 @@ func TestWaitForWake_BlockedProbeEndsAtDeadline(t *testing.T) {
 	tp.clock.BlockUntil(4) // burst done; the startup wait
 	tp.clock.Advance(tp.svc.config.StartupTime)
 
-	// The in-loop check blocks on the full 4s deadline. The fake clock runs
-	// past it: the timeout must end the wake, and no second burst may start.
+	// The in-loop check blocks on the 2s wake cap. The fake clock runs
+	// past the budget: the timeout must end the wake, and no second burst
+	// may start.
 	tp.clock.Advance(4*time.Second + time.Millisecond)
 	select {
 	case err := <-result:

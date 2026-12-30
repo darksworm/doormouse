@@ -60,9 +60,10 @@ var version = "dev"
 const shutdownGrace = 15 * time.Second
 
 // healthCheckTimeout caps a single health check, HTTP or TCP alike. The TCP cap has
-// to live on the dialer rather than relying on the caller's context: waitForWake and
-// markReadyIfHealthy pass their caller's context through undeadlined, and a dropped
-// SYN would otherwise block for the kernel's whole retry schedule.
+// to live on the dialer rather than relying on the caller's context: markReadyIfHealthy
+// passes its caller's context through undeadlined, and a dropped SYN would otherwise
+// block for the kernel's whole retry schedule. Checks issued during a wake carry a
+// shorter deadline of their own (wakeCheckTimeout).
 const healthCheckTimeout = 5 * time.Second
 
 // A retried accept backs off between attempts, so a listener that is failing for a
@@ -1437,6 +1438,14 @@ func initialBurstDuration(m *Machine) time.Duration {
 // packet ever having been sent.
 const wakeCheckReserve = 2 * time.Second
 
+// wakeCheckTimeout caps every health check a wake issues, well below
+// healthCheckTimeout. Against a sleeping host that drops probes, a 5s check
+// turns each poll cycle into a 5s stall; 2s is ample for a LAN liveness
+// answer and keeps cold-wake cycles short. The cap covers both the pre-wake
+// probe and the in-loop checks, and nothing else: background and readiness
+// checks keep the full healthCheckTimeout.
+const wakeCheckTimeout = 2 * time.Second
+
 // wakeAndWait makes sure a wake is in flight for the machine, then makes the
 // caller wait for its outcome bounded by the caller's ctx. The wake itself is
 // owned by the proxy, not by any request: it runs in its own goroutine on a
@@ -1605,10 +1614,11 @@ func (p *ProxyService) reportWOLFailure(machine *Machine, iface WOLInterface, er
 //
 // The whole operation is bounded by the machine's wake timeout (its
 // wake_timeout, or the global timeout when the machine does not override it) -
-// deliberately independent of any client request's deadline. Health probes run
-// on a context that expires with that budget, no burst starts once the budget
-// is spent, and a quiet period that would run past the deadline is cut short
-// once, so a check can still land in time.
+// deliberately independent of any client request's deadline. Every probe runs
+// on a context capped at wakeCheckTimeout as well as by that budget: a host
+// that drops probes fails a check in 2s instead of stalling the cycle, no
+// burst starts once the budget is spent, and a quiet period that would run
+// past the deadline is cut short once, so a check can still land in time.
 //
 // The wake logs one line when it ends: the success line above carries the
 // duration and the totals, and a timeout carries them in its error - the wake
@@ -1657,9 +1667,11 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine) error 
 	// The check is capped below the full budget: it has to leave room for the
 	// first burst and a confirmation check inside it, or a slow probe would
 	// fail the wake without a single packet ever going out. A budget too tight
-	// for that skips the check and goes straight to packets.
+	// for that skips the check and goes straight to packets. It is capped at
+	// wakeCheckTimeout as well, so a host that drops probes holds up the first
+	// burst for at most 2s instead of running to the budget.
 	if preBudget := wakeTimeout - initialBurstDuration(machine) - wakeCheckReserve; preBudget > 0 {
-		preCtx, cancelPre := context.WithTimeout(deadlineCtx, preBudget)
+		preCtx, cancelPre := context.WithTimeout(deadlineCtx, min(preBudget, wakeCheckTimeout))
 		checksRun++
 		up := p.healthChecker.Check(preCtx, machine.Config.HealthCheck, "", "wake")
 		cancelPre()
@@ -1770,7 +1782,13 @@ func (p *ProxyService) waitForWake(ctx context.Context, machine *Machine) error 
 		}
 
 		checksRun++
-		if p.healthChecker.Check(deadlineCtx, machine.Config.HealthCheck, "", "wake") {
+		// The check carries the short wake cap on top of the budget deadline:
+		// a host that drops probes fails this check in 2s, so the cycle moves
+		// on to the next burst instead of stalling for the full probe timeout.
+		checkCtx, cancelCheck := context.WithTimeout(deadlineCtx, wakeCheckTimeout)
+		up := p.healthChecker.Check(checkCtx, machine.Config.HealthCheck, "", "wake")
+		cancelCheck()
+		if up {
 			machine.mu.Lock()
 			machine.IsHealthy = true
 			machine.LastCheck = p.clock.Now()
